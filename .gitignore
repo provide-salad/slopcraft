@@ -1,0 +1,15 @@
+# build artifacts
+/slopcraft
+/tests/test_md5
+/tests/test_nbt
+/tests/test_config
+/tests/test_chunk
+*.o
+*.d
+__pycache__/
+
+# reference vanilla 1.20.1 server (110 MB: jar + world + libraries),
+# used to cross-check the wire tests. Re-provision per PLAN.md.
+/testserver/
+# node deps for tools/validate_prismarine.js
+tools/node_modules/

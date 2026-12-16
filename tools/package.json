@@ -1,0 +1,9 @@
+{
+  "name": "slopcraft-tools",
+  "version": "1.0.0",
+  "private": true,
+  "description": "node deps for tools/validate_prismarine.js (third-party chunk validation)",
+  "dependencies": {
+    "prismarine-chunk": "^1.41.0"
+  }
+}
