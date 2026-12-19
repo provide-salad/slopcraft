@@ -1,0 +1,45 @@
+# tests/fixtures/script_test.slp — the integration fixture for
+# tests/test_script.py. Every handler here produces an observable
+# wire effect the suite pins; the /boom command is a DELIBERATE
+# runtime error used to prove a buggy handler logs and the server
+# keeps running.
+#
+# Run with a config like:
+#   gamemode = creative
+#   script = tests/fixtures/script_test.slp
+
+joins = 0
+
+on join(p) {
+    joins = joins + 1
+    say("welcome " + p.name + " (join #" + joins + ")")
+}
+
+on chat(p, message) {
+    if (contains(message, "!ping")) {
+        msg(p, "pong " + p.name)
+    }
+}
+
+on command(p, cmd) {
+    if (cmd == "build") {
+        setblock(0, 64, 0, "stone")
+        msg(p, "built")
+    } else if (cmd == "tp") {
+        teleport(p, 100.5, 70, 200.5)
+    } else if (cmd == "suicide") {
+        kick(p, "script says bye")
+    } else if (cmd == "boom") {
+        log(zz) # deliberate runtime error: unknown variable
+    }
+}
+
+on leave(p) {
+    say(p.name + " has left the server")
+}
+
+on tick() {
+    if (len(players) > 0) {
+        msg(players[0], "tick")
+    }
+}

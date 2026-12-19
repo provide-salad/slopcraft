@@ -71,4 +71,20 @@ bool reader_string(reader *r, char *out, size_t cap, size_t *out_len);
 bool reader_skip_string(reader *r);          /* advance past a string without copying */
 bool reader_skip(reader *r, size_t n);       /* advance past n raw bytes */
 
+/* ---------------- BlockPos (1.20.1 wire form) ---------------- */
+
+/*
+ * A BlockPos travels as ONE packed big-endian int64 — NOT three VarInts
+ * (that's the pre-1.13 form). Layout, decoded from the jar's BlockPos
+ * class constants (gu.<clinit>: 26/12/26-bit fields at shifts 38/0/12):
+ *
+ *   pack:   ((x & 0x3FFFFFF) << 38) | ((z & 0x3FFFFFF) << 12) | (y & 0xFFF)
+ *   unpack: x = sign-extend 26 bits @38, y = 12 bits @0, z = 26 bits @12
+ *
+ * The 26-bit fields cover the ±30,000,000 world border (25 bits + sign);
+ * y's 12 bits cover -64..319 with room to spare.
+ */
+void wbuf_blockpos(wbuf *w, int x, int y, int z);
+bool reader_blockpos(reader *r, int *x, int *y, int *z);
+
 #endif /* SLOPCRAFT_PROTOCOL_H */

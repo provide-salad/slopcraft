@@ -49,7 +49,9 @@ import time
 HOST = os.environ.get("TARGET_HOST", "127.0.0.1")
 PORT = int(os.environ.get("TARGET_PORT", "25565"))
 
-RADIUS = 2                 # slopcraft's CHUNK_RADIUS (5x5 window)
+RADIUS = 2                 # slopcraft's default window radius: the 5x5
+                           # island a connection gets before its Client
+                           # Information (play 0x08) resizes it (M3.5)
 SPAWN_CHUNK = (0, 0)       # spawn 8/65/8 -> chunk (0, 0)
 CHUNK_BLOB_LEN = 6345      # 3 palette sections + 21 single + 24 biomes
 HM_VALUE = 129             # (top non-air y + 1) + 64 bias, every column

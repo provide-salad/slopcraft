@@ -1,0 +1,97 @@
+# scripts/example.slp — a tour of the slp scripting language.
+#
+# Enable it by adding this to slopcraft.conf:
+#
+#     script = scripts/example.slp
+#
+# ...and restarting. The file is loaded once at startup; a parse
+# error is FATAL (the server refuses to start with a broken script —
+# a silently disabled script is worse than a loud failure). There is
+# no hot reload in v1.
+#
+# Full language reference: docs/SCRIPTING.md
+
+# --- globals ---------------------------------------------------------
+# A name assigned outside any function is GLOBAL: it survives across
+# events and every handler sees it. Top-level statements run exactly
+# once, at load — that's where scripts initialize their state.
+
+welcome = "Welcome to slopcraft!"
+greetings = 0        # players joined since startup
+last_count = -1      # last tick's player count (for quiet logs)
+
+# --- helpers ----------------------------------------------------------
+# Functions live at the top level (`fn name(params) { ... }`).
+# Parameters are LOCAL — they shadow globals of the same name inside
+# the function. A function may call one defined further down the file.
+
+fn greet_name(p) {
+    return p.name
+}
+
+# --- events -----------------------------------------------------------
+# `on <event>(params) { ... }` subscribes a handler. The events:
+#
+#   join(p)                   a player finished joining the world
+#   leave(p)                  a player is being torn down
+#   chat(p, message)          a player said something (trimmed)
+#   command(p, command)       a player ran /command (no leading slash)
+#   place(p, x, y, z, block)  a block was placed (block = its name)
+#   break(p, x, y, z, block)  a block was broken (block is always "air")
+#   tick()                    once per second
+#
+# Several handlers may subscribe to one event; they run in source
+# order. A handler that errors is logged ("[script] file:line: msg")
+# and skipped — the server and the other handlers keep running.
+
+on join(p) {
+    greetings = greetings + 1
+    say(welcome + ", " + greet_name(p) + "!")
+    msg(p, "You are player #" + p.id + " — " + len(players) + " online.")
+    if (p.gamemode == 1) {
+        msg(p, "Creative mode: double-tap jump to fly.")
+    }
+}
+
+on leave(p) {
+    say(p.name + " left the server.")
+}
+
+on chat(p, message) {
+    # A tiny help bot. `contains` is a substring test; strings
+    # concatenate with + (numbers format themselves).
+    if (contains(message, "!help")) {
+        msg(p, "Try: !time, !where, /kit")
+    }
+    if (contains(message, "!time")) {
+        msg(p, "Unix time is " + time() + ".")
+    }
+    if (contains(message, "!where")) {
+        # expressions never span newlines — build the position string
+        # first. (`pos` is a GLOBAL: only fn parameters are locals.)
+        pos = floor(p.x) + ", " + floor(p.y) + ", " + floor(p.z)
+        msg(p, "You are at " + pos + ".")
+    }
+}
+
+on command(p, cmd) {
+    # give()/gamemode() ride the REAL command table, so a bad item or
+    # mode fails with exactly the message /give would show.
+    if (cmd == "kit") {
+        give(p, "stone", 64)
+        give(p, "oak_planks", 32)
+        give(p, "torch", 16)   # not in the item table — fails loudly
+        msg(p, "Kit delivered (except the torches — see why?)")
+    }
+}
+
+on tick() {
+    # Log a line only when the player count CHANGES — a per-second
+    # log() would drown the server log. Globals make the comparison
+    # stateful across dispatches.
+    n = len(players)
+    if (n != last_count) {
+        last_count = n
+        log("online: " + n)
+    }
+}

@@ -162,6 +162,10 @@ conn *net_accept(net_server *s)
     c->srv = s;
     c->fd = fd;
     c->state = CONN_HANDSHAKE;
+    c->spawn_slot = -1;   /* calloc zeroes it; 0 is a real slot */
+    /* Until the client's Client Information says otherwise, the streamed
+     * chunk window is the default-radius island (see net.h). */
+    c->view_radius = SLOPCRAFT_CHUNK_RADIUS_DEFAULT;
     c->next = s->conns;
     s->conns = c;
     s->nconns++;
@@ -289,6 +293,15 @@ void net_conn_close(conn *c)
 void net_conn_free(conn *c)
 {
     net_server *s = c->srv;
+    /*
+     * M4a: the world hears goodbye here. net_conn_free is the single
+     * teardown point (main.c's reaper and net_server_free both land
+     * here), so the leave broadcast runs before the unlink — it still
+     * walks the conn list and skips c itself. Sending to the other
+     * conns can only queue bytes or inline-write their sockets; a
+     * failed write marks THAT conn dead, it never re-enters free.
+     */
+    packets_player_leave(c);
     epoll_ctl(s->epoll_fd, EPOLL_CTL_DEL, c->fd, NULL);
     close(c->fd);
 

@@ -21,6 +21,19 @@
 /* Vanilla-ish packet size ceiling; anything bigger is a dead connection. */
 #define SLOPCRAFT_MAX_PACKET (2 * 1024 * 1024)
 
+/*
+ * Chunk-window radius (in chunk columns) for one connection's streamed
+ * window. DEFAULT is what a connection uses before the client tells us
+ * its render distance (the 5x5 island M3 shipped with, and what test
+ * clients that never send Client Information still get). MIN/MAX clamp
+ * what the Client Information packet (play 0x08) may ask for: MAX is
+ * the view distance Join Game already advertises — a client asking for
+ * more than the server says it sends gets the advertised amount.
+ */
+#define SLOPCRAFT_CHUNK_RADIUS_DEFAULT 2
+#define SLOPCRAFT_CHUNK_RADIUS_MIN 1
+#define SLOPCRAFT_CHUNK_RADIUS_MAX 10
+
 /* Where a connection is in the protocol state machine. */
 typedef enum {
     CONN_HANDSHAKE, /* waiting for the handshake packet */
@@ -77,15 +90,117 @@ typedef struct conn {
     uint8_t  player_uuid[16];
 
     /*
+     * M6: the player's gamemode — the Join Game gameMode byte (0
+     * survival, 1 creative, 2 adventure, 3 spectator). Initialized
+     * from the config's "gamemode" key at login; /gamemode changes it
+     * at runtime (no persistence — a reconnect resets to the config).
+     * Read by Join Game, the PlayerInfo packets, and the abilities
+     * packet.
+     */
+    int      gamemode;
+
+    /*
+     * M6: survival mining — the block this connection is currently
+     * breaking. A 0x1d START_DESTROY_BLOCK records the target and
+     * the time; the matching STOP only destroys it if the block's
+     * hand-break time (vanilla's hardness formula — slp_break_ticks_hand
+     * in packets.c) has elapsed, with slack for network latency.
+     * Creative skips the gate entirely. One record per connection —
+     * vanilla tracks a single mining target too. The conn is calloc'd,
+     * so mining_active starts false.
+     */
+    bool     mining_active;
+    uint64_t mining_start_ms;
+    int      mining_x, mining_y, mining_z;
+
+    /*
      * M3 chunk streaming. The client always holds the chunk column
-     * window [sent_c ± CHUNK_RADIUS]² around the player's chunk; when
+     * window [sent_c ± sent_radius]² around the streamed center; when
      * the player's chunk leaves that square we re-center on them and
      * stream the columns that newly entered (columns already sent are
      * skipped — resending is legal but wasteful). chunks_streamed is
      * false until the initial burst at spawn has gone out.
+     *
+     * M3.5: the radius is per-connection. view_radius is the radius in
+     * effect — it starts at SLOPCRAFT_CHUNK_RADIUS_DEFAULT and follows
+     * the client's render distance once its Client Information packet
+     * (play 0x08) has been parsed (clamped to [MIN, MAX]). sent_radius
+     * is the radius the LAST streamed window actually went out at; a
+     * mismatch between the two means the window is stale and
+     * stream_chunks_around re-evaluates it (grow: stream the new ring;
+     * shrink: the new window is inside the old one, nothing to send).
      */
-    int32_t  sent_cx, sent_cz;
+    int32_t  sent_cx, sent_cz;   /* center of the last streamed window */
+    int32_t  sent_radius;        /* radius that window went out at */
+    int32_t  view_radius;        /* radius in effect (client's render distance) */
     bool     chunks_streamed;
+
+    /*
+     * M4a presence + movement sync. entity_id is the id Join Game handed
+     * this connection (the player themself — unique process-wide, never
+     * 0). px/py/pz + yaw/pitch + on_ground are the latest the client
+     * reported; sent_* is what the world last heard — the MoveEntity
+     * delta base, with the jar's VecDeltaCodec semantics (quantize each
+     * coordinate with Math.round(v * 4096), subtract, clamp to i16).
+     * sent_yaw_q/sent_pitch_q are the rotation bytes last relayed
+     * ((byte) floor(deg * 256/360), float math — see packets.c). joined
+     * marks "in the world": eligible for the join/leave broadcast and
+     * as a relay recipient.
+     */
+    bool     joined;
+    int32_t  entity_id;
+    /*
+     * Spawn slot (packets.c: SPAWN_SLOT_DX/DZ): concurrent players never
+     * stack at one spawn — vanilla gives every player a different,
+     * deterministic position (two synthetic clients against 25599 on
+     * 2026-12-17 always landed ~10 blocks apart, stable per name).
+     * Stacking real clients puts each camera INSIDE the other's model:
+     * the model backface-culls from the inside (invisible) while the
+     * hitbox still collides and stays F3-targetable — the "invisible
+     * but solid" report. -1 = no slot held (never joined, or freed at
+     * teardown).
+     */
+    int      spawn_slot;
+    double   px, py, pz;               /* latest reported position */
+    float    yaw, pitch;               /* latest reported rotation (degrees) */
+    uint8_t  on_ground;
+    double   sent_px, sent_py, sent_pz;
+    int8_t   sent_yaw_q, sent_pitch_q; /* rotation bytes last relayed */
+    uint8_t  sent_on_ground;
+
+    /*
+     * M4b: the hotbar slot the client last reported holding
+     * (SetCarriedItem, play 0x28 — the wire carries the slot NUMBER
+     * only; since M5 the server also SENT the contents at join
+     * (SetCarriedItem + ContainerSetContent), so this slot indexes a
+     * real inventory the client can see). -1 = never reported.
+     */
+    int16_t  held_slot;
+
+    /*
+     * M6: the per-connection inventory — the 46 slots of the window-0
+     * player container (wire layout: 0-8 armor/offhand/crafting,
+     * 9-35 main, 36-44 hotbar, 45 crafting result). Seeded with the
+     * join kit at login (inv_seed_kit), /give adds stacks at runtime;
+     * nothing persists across reconnects (v1). inv_item holds ITEM
+     * registry ids (0 = empty slot), inv_count the stack size
+     * (0 = empty). inv_state is the container stateId: 1 after the
+     * join sync, +1 per SetSlot (s2c 0x14) sent — the reference
+     * server's per-packet increment (captured 2026-12-16).
+     */
+    uint32_t inv_item[46];
+    uint8_t  inv_count[46];
+    uint32_t inv_state;
+
+    /*
+     * M5: swing relay (play 0x2f -> s2c 0x04 Animate). swing_ready_ms
+     * is the earliest instant the next swing from this connection gets
+     * relayed: vanilla's arm-swing state machine drops swings while the
+     * previous swing animation is still playing (measured against
+     * 25599: two swings 150 ms apart -> one Animate, 250 ms apart ->
+     * two). 0 = always ready.
+     */
+    uint64_t swing_ready_ms;
 
     struct conn *next;                    /* server's connection list */
 } conn;

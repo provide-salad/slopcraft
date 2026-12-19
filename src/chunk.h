@@ -39,8 +39,10 @@
 /*
  * Build a complete Chunk Data packet (packet-id VarInt 0x24 + full body)
  * for chunk column (cx, cz) into w. Check w->oom once at the end, per
- * the wbuf contract. The packet is a pure function of (cx, cz) — the
- * flat world is infinite and stateless.
+ * the wbuf contract. The packet is a pure function of (cx, cz) and the
+ * world overlay (M4b edits) — the flat generator itself is stateless,
+ * but player edits ride on top (world_overlay.h) and every build
+ * reflects them.
  */
 void chunk_build(wbuf *w, int cx, int cz);
 

@@ -307,6 +307,44 @@ def wait_for_keepalive(c, sc, timeout):
     return None
 
 
+def read_until_play_disconnect(c, sc, what, timeout=25):
+    """Read until the first interesting play packet — the 0x1a kick the
+    kick scenarios wait for. Tolerates everything a busy server adds:
+    other players' presence traffic (PlayerInfoUpdate 0x3a / AddPlayer
+    0x03 / Entity Metadata 0x52 / Update Attributes 0x6a / the initial
+    MoveEntity 0x2b — the parallel slow scenarios' clients joining),
+    their leave broadcasts (PlayerInfoRemove 0x39 / RemoveEntities
+    0x3e), system chat (0x64 — join/leave notices, and any script-
+    broadcast message the config's `script` key may add), M6 equipment
+    syncs (0x55), M6 world-clock updates (0x5e), and keep-alive
+    challenges (answered). Returns (pid, body); None if the connection
+    died or the window ran out (the check is recorded)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        c.s.settimeout(max(0.1, deadline - time.monotonic()))
+        try:
+            pid, body = c.read_packet()
+        except TimeoutError:
+            continue
+        except (ConnectionError, OSError):
+            sc.check(False, what, "server closed the connection")
+            return None
+        if pid == 0x23:
+            c.send(packet(0x12, body))  # answered; keep waiting
+        elif pid in (0x39, 0x3e, 0x55):
+            pass  # another player's leave / equipment — not our business
+        elif pid in (0x3a, 0x03, 0x52, 0x6a, 0x2b):
+            pass  # another player's presence / join companions — not ours
+        elif pid == 0x5e:
+            pass  # M6 world clock (UpdateTime ~1/s) — not our business
+        elif pid == 0x64:
+            pass  # system chat (notice, or the script's own message)
+        else:
+            return pid, body
+    sc.check(False, what, "no kick within %ds" % timeout)
+    return None
+
+
 # ---------------- scenarios ----------------
 
 def parse_joingame(sc, body):
@@ -434,8 +472,15 @@ def sc_happy(sc):
     pid, body = c.read_packet()
     sc.check(pid == 0x34, "abilities packet 0x34", f"got 0x{pid:02x}")
     cur = Cursor(body)
-    sc.check(cur.i8() == 0 and cur.f32() == 0.0 and cur.f32() == 0.0 and cur.left == 0,
-             "abilities zeroed")
+    # M6: vanilla's captured creative abilities (25599, 2026-12-16):
+    # flags 0x0d (invulnerable, allow-fly, instabuild), fly 0.05,
+    # walk 0.1. The pre-M6 pin was all zeros — which blocked creative
+    # flight and starved movement prediction. (A survival-configured
+    # server sends flags 0 with the same speeds; test_m6_survival's
+    # scratch server doesn't assert the bytes.)
+    sc.check(cur.i8() == 0x0d and abs(cur.f32() - 0.05) < 1e-6
+             and abs(cur.f32() - 0.1) < 1e-6 and cur.left == 0,
+             "abilities = vanilla creative (0d, 0.05, 0.1)")
 
     # 5. Confirm the teleport, like a real client's first play packet.
     c.send(packet(0x00, varint(1)))
@@ -509,12 +554,12 @@ def sc_wrong_keepalive(sc):
     sc.check(len(chal) == 8, "challenge is 8 bytes", str(len(chal)))
     wrong = int.from_bytes(chal, "big") ^ 0xDEADBEEFCAFEF00D
     c.send(packet(0x12, struct.pack(">Q", wrong)))
-    try:
-        pid, body = c.read_packet()
-    except (ConnectionError, OSError, TimeoutError) as e:
-        sc.check(False, "wrong keep-alive id -> kick Disconnect", str(e))
+    got = read_until_play_disconnect(
+        c, sc, "wrong keep-alive id -> kick Disconnect", timeout=15)
+    if got is None:
         c.close()
         return
+    pid, body = got
     sc.check(pid == 0x1A, "wrong keep-alive id -> play Disconnect 0x1a", f"got 0x{pid:02x}")
     try:
         reason = json.loads(Cursor(body).string())
@@ -532,17 +577,12 @@ def sc_keepalive_timeout(sc):
     if chal is None:
         return
     # Answer nothing. The deadline is challenge+15 s; wait it out.
-    c.s.settimeout(25)
-    try:
-        pid, body = c.read_packet()
-    except TimeoutError:
-        sc.check(False, "unanswered challenge -> kick within 25 s", "no packet arrived")
+    got = read_until_play_disconnect(
+        c, sc, "unanswered challenge -> kick within 25 s", timeout=25)
+    if got is None:
         c.close()
         return
-    except ConnectionError as e:
-        sc.check(False, "unanswered challenge -> graceful kick", f"hard close: {e}")
-        c.close()
-        return
+    pid, body = got
     sc.check(pid == 0x1A, "unanswered challenge -> play Disconnect 0x1a", f"got 0x{pid:02x}")
     try:
         reason = json.loads(Cursor(body).string())

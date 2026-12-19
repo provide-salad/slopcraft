@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h> /* strcasecmp — the gamemode key */
 
 #include "net.h" /* slp_log */
 
@@ -30,6 +31,7 @@
     "Slopcraft — a vibe-coded Minecraft server (M2: you're in!)"
 #define DEF_MAX_PLAYERS 20
 #define DEF_SERVER_FULL "The server is full!"
+#define DEF_GAME_MODE SLP_GAMEMODE_CREATIVE /* M6: was hardcoded creative */
 
 /* Sanity ceiling: a config over 64 KB is a paste job, not a config. */
 #define CONFIG_MAX_BYTES (64 * 1024)
@@ -40,7 +42,10 @@ void config_init(slp_config *cfg)
 {
     snprintf(cfg->motd, sizeof cfg->motd, "%s", DEF_MOTD);
     cfg->max_players = DEF_MAX_PLAYERS;
+    cfg->port = SLP_DEFAULT_PORT;
+    cfg->gamemode = DEF_GAME_MODE;
     cfg->welcome_message[0] = '\0'; /* off unless configured */
+    cfg->script_path[0] = '\0';     /* off unless configured */
     snprintf(cfg->server_full_message, sizeof cfg->server_full_message,
              "%s", DEF_SERVER_FULL);
 }
@@ -84,6 +89,37 @@ static void apply_int(slp_config *cfg, const char *key, const char *val,
         return;
     }
     cfg->max_players = (int)v;
+}
+
+/* Same shape as apply_int, for the listen port. A CLI positional argument
+ * still wins over this key (main.c decides that, not the loader). */
+static void apply_port(slp_config *cfg, const char *key, const char *val,
+                       int lineno)
+{
+    char *end = NULL;
+    long v = strtol(val, &end, 10);
+    if (!end || *end != '\0' || v < 1 || v > 65535) {
+        slp_log("config line %d: %s '%s' not a number in 1-65535 — keeping %d",
+                lineno, key, val, cfg->port);
+        return;
+    }
+    cfg->port = (int)v;
+}
+
+/* M6: the Join Game gameMode byte. Two accepted words (case-insensitive);
+ * anything else warns and keeps the current value — a typo'd gamemode
+ * should cost a log line, not the server's boot. */
+static void apply_gamemode(slp_config *cfg, const char *key, const char *val,
+                           int lineno)
+{
+    if (strcasecmp(val, "survival") == 0) {
+        cfg->gamemode = SLP_GAMEMODE_SURVIVAL;
+    } else if (strcasecmp(val, "creative") == 0) {
+        cfg->gamemode = SLP_GAMEMODE_CREATIVE;
+    } else {
+        slp_log("config line %d: %s '%s' not 'survival' or 'creative' — "
+                "keeping %d", lineno, key, val, cfg->gamemode);
+    }
 }
 
 bool config_load_file(slp_config *cfg, const char *path)
@@ -148,12 +184,19 @@ bool config_load_file(slp_config *cfg, const char *path)
                     set_string(cfg->motd, sizeof cfg->motd, val, key, lineno);
                 } else if (strcmp(key, "max_players") == 0) {
                     apply_int(cfg, key, val, lineno);
+                } else if (strcmp(key, "port") == 0) {
+                    apply_port(cfg, key, val, lineno);
+                } else if (strcmp(key, "gamemode") == 0) {
+                    apply_gamemode(cfg, key, val, lineno);
                 } else if (strcmp(key, "welcome_message") == 0) {
                     set_string(cfg->welcome_message, sizeof cfg->welcome_message,
                                val, key, lineno);
                 } else if (strcmp(key, "server_full_message") == 0) {
                     set_string(cfg->server_full_message,
                                sizeof cfg->server_full_message, val, key, lineno);
+                } else if (strcmp(key, "script") == 0) {
+                    set_string(cfg->script_path, sizeof cfg->script_path,
+                               val, key, lineno);
                 } else {
                     slp_log("config %s:%d: unknown key '%s' — ignored",
                             path, lineno, key);

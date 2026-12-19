@@ -318,3 +318,40 @@ bool reader_skip(reader *r, size_t n)
     r->pos += n;
     return true;
 }
+/* ---------------- BlockPos ---------------- */
+
+/*
+ * Sign-extend the low `bits` bits of v to an int32. All fields are at
+ * most 26 bits wide, so the truncated result always fits int32 and the
+ * correction step can't overflow it. Plain unsigned shifts + one
+ * conditional subtract — no implementation-defined shift behavior
+ * anywhere (left-shifting a negative signed value is UB in C11).
+ */
+static int32_t blockpos_sext(uint64_t v, int bits)
+{
+    uint64_t mask = (bits >= 64) ? ~0ULL : (((uint64_t)1 << bits) - 1);
+    uint64_t sign = (uint64_t)1 << (bits - 1);
+    int32_t r = (int32_t)(v & mask); /* fits: bits <= 26 < 31 */
+    if ((int32_t)(v & sign))
+        r -= (int32_t)(sign << 1);
+    return r;
+}
+
+void wbuf_blockpos(wbuf *w, int x, int y, int z)
+{
+    uint64_t p = ((uint64_t)(int64_t)x & 0x3FFFFFFULL) << 38
+               | ((uint64_t)(int64_t)z & 0x3FFFFFFULL) << 12
+               | ((uint64_t)(int64_t)y & 0xFFFULL);
+    wbuf_u64(w, p);
+}
+
+bool reader_blockpos(reader *r, int *x, int *y, int *z)
+{
+    uint64_t p = 0;
+    if (!reader_u64(r, &p))
+        return false;
+    *x = blockpos_sext(p >> 38, 26);
+    *y = blockpos_sext(p, 12);
+    *z = blockpos_sext(p >> 12, 26);
+    return true;
+}

@@ -4,6 +4,7 @@
 /tests/test_nbt
 /tests/test_config
 /tests/test_chunk
+/tests/test_script
 *.o
 *.d
 __pycache__/

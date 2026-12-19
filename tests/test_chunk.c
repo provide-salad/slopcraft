@@ -2,7 +2,8 @@
 
 /*
  * test_chunk.c — unit tests for the flat-world chunk serializer
- * (src/world.c + src/chunk.c).
+ * (src/world.c + src/world_overlay.c + src/chunk.c) and the wire
+ * primitives they lean on (src/protocol.c).
  *
  * The wire format is pinned in protocol/1.20.1-chunk-data.md (capture-
  * verified against a real 1.20.1 server); these tests check the C
@@ -20,6 +21,15 @@
  *   4. Translation invariance: chunk (5,-3) must be byte-identical to
  *      chunk (0,0) except for the x/z fields — the flat world has no
  *      horizontal structure.
+ *   5. BlockPos wire form: the packed-long round trip (incl. the field
+ *      extremes) and one hand-computed byte pattern.
+ *   6. The M4b overlay: edit semantics (set/replace/reject), the
+ *      chunk gather, and the serializer generalization — edited
+ *      sections switch container form both ways (single-value gains a
+ *      second state -> indirect; a palette section losing its variety
+ *      -> single-value), with edits staying inside their chunk column.
+ *      Runs LAST: the overlay is process-global with no clear, and
+ *      tests 3/4 need it empty.
  *
  * Build & run:  make test
  */
@@ -29,6 +39,7 @@
 #include "chunk.h"
 #include "protocol.h"
 #include "world.h"
+#include "world_overlay.h"
 
 static int failures;
 static int checks;
@@ -430,11 +441,359 @@ static void test_packet(void)
     wbuf_free(&wb);
 }
 
+/* ---- 5. BlockPos wire form ---- */
+
+static void test_blockpos(void)
+{
+    /* The 26/12/26-bit field extremes (world border ±33554431, y
+     * ±2047/-2048) plus the everyday case. */
+    static const int32_t cases[][3] = {
+        { 8, 64, 8 },
+        { 0, 0, 0 },
+        { -1, -1, -1 },
+        { 33554431, 2047, -33554432 },
+        { -33554432, -2048, 33554431 },
+        { 12345, -64, -999 },
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0] && ok; i++) {
+        wbuf w;
+        wbuf_init(&w);
+        wbuf_blockpos(&w, cases[i][0], cases[i][1], cases[i][2]);
+        ok = !w.oom && w.len == 8;
+        reader r;
+        reader_init(&r, w.data, w.len);
+        int x = 0xdead, y = 0xdead, z = 0xdead;
+        ok = ok && reader_blockpos(&r, &x, &y, &z) && !reader_left(&r);
+        ok = ok && x == cases[i][0] && y == cases[i][1] && z == cases[i][2];
+        if (!ok)
+            printf("       case %zu: got (%d, %d, %d)\n", i, x, y, z);
+        wbuf_free(&w);
+    }
+    check(ok, "BlockPos packed-long round trip (incl. field extremes)");
+
+    /* One hand-computed pattern, so the test isn't circular: (8, 64, 8)
+     * packs as (8 << 38) | (8 << 12) | 64 = 00 00 02 00 00 00 80 40. */
+    wbuf w;
+    wbuf_init(&w);
+    wbuf_blockpos(&w, 8, 64, 8);
+    static const uint8_t want[8] = {0x00, 0x00, 0x02, 0x00,
+                                    0x00, 0x00, 0x80, 0x40};
+    check(w.len == 8 && memcmp(w.data, want, 8) == 0,
+          "BlockPos (8, 64, 8) = 00 00 02 00 00 00 80 40 (hand-computed)");
+    wbuf_free(&w);
+
+    /* Truncated input fails soft. */
+    uint8_t short_buf[7] = {0};
+    reader r;
+    reader_init(&r, short_buf, sizeof short_buf);
+    int x, y, z;
+    check(!reader_blockpos(&r, &x, &y, &z), "truncated BlockPos fails");
+}
+
+/* ---- 6. the M4b overlay + the serializer generalization ---- */
+
+/* Unpack a 4-bit indirect section's data longs into state ids, index
+ * (y<<8)|(z<<4)|x (LSB-first within each long, no straddling). */
+static void unpack4(const uint8_t *data, size_t dlen,
+                    const uint32_t *pal, uint32_t *out)
+{
+    for (size_t i = 0; i < dlen; i++) {
+        uint64_t v = p_be_long(data + i * 8);
+        for (int k = 0; k < 16; k++) {
+            size_t idx = i * 16 + (size_t)k;
+            if (idx < 4096)
+                out[idx] = pal[(v >> (4 * k)) & 0xF];
+        }
+    }
+}
+
+/* NBT payload skipper (generic — the heightmap compound only uses
+ * LongArrays, but a drift in the NBT shape should fail, not desync). */
+static bool nbt_skip_payload(uint8_t t);
+
+static bool nbt_skip_tagged(uint8_t t)
+{
+    uint8_t hi, lo;
+    if (!p_u8(&hi) || !p_u8(&lo))
+        return false;
+    if (!p_skip((size_t)(hi << 8 | lo)))
+        return false;
+    return nbt_skip_payload(t);
+}
+
+static bool nbt_skip_payload(uint8_t t)
+{
+    switch (t) {
+    case 0x00: return true; /* TAG_End: no payload */
+    case 0x01: { uint8_t b; return p_u8(&b); }
+    case 0x02: return p_skip(2);
+    case 0x03: return p_skip(4);
+    case 0x04: return p_skip(8);
+    case 0x05: return p_skip(4);
+    case 0x06: return p_skip(8);
+    case 0x07: { int32_t n; return p_i32(&n) && p_skip((size_t)n); }
+    case 0x08: {
+        uint8_t a, b;
+        return p_u8(&a) && p_u8(&b) && p_skip((size_t)(a << 8 | b));
+    }
+    case 0x09: { /* list: element type + count + payload-only elements */
+        uint8_t et;
+        int32_t n;
+        if (!p_u8(&et) || !p_i32(&n))
+            return false;
+        for (int32_t i = 0; i < n; i++)
+            if (!nbt_skip_payload(et))
+                return false;
+        return true;
+    }
+    case 0x0a: { /* compound: tagged values until TAG_End */
+        for (;;) {
+            uint8_t t2;
+            if (!p_u8(&t2))
+                return false;
+            if (t2 == 0x00)
+                return true;
+            if (!nbt_skip_tagged(t2))
+                return false;
+        }
+    }
+    case 0x0b: { int32_t n; return p_i32(&n) && p_skip((size_t)n * 4); }
+    case 0x0c: { int32_t n; return p_i32(&n) && p_skip((size_t)n * 8); }
+    default:
+        return false;
+    }
+}
+
+/* Walk an emitted chunk's header + heightmaps + blob, returning
+ * section `sec`'s solid count + block container. Every section pair
+ * must parse clean; a drift fails the check. */
+static bool find_section(const uint8_t *data, size_t len, int sec,
+                         int16_t *solid, tcontainer *out)
+{
+    p_reset(data, len);
+    uint32_t pid;
+    int32_t cx, cz;
+    if (!p_varint(&pid) || pid != 0x24 || !p_i32(&cx) || !p_i32(&cz))
+        return false;
+    uint8_t t;
+    if (!p_u8(&t) || t != 0x0a || !nbt_skip_tagged(0x0a))
+        return false; /* heightmaps root compound */
+
+    uint32_t blob_len;
+    if (!p_varint(&blob_len))
+        return false;
+
+    bool ok = true;
+    for (int s = 0; s < WORLD_SECTIONS && ok; s++) {
+        int16_t sol;
+        tcontainer blk, bio;
+        memset(&blk, 0, sizeof blk);
+        memset(&bio, 0, sizeof bio);
+        ok = p_i16(&sol);
+        if (!ok) break;
+        ok = ok && p_container(&blk);
+        if (!ok) break;
+        ok = ok && p_container(&bio);
+        if (!ok) break;
+        if (s == sec) {
+            *solid = sol;
+            *out = blk;
+        }
+    }
+    return ok;
+}
+
+static void test_overlay(void)
+{
+    static uint32_t vals[4096]; /* unpacked-section scratch */
+
+    /* Baseline: chunk (5,-3) with an EMPTY overlay — the locality
+     * comparison at the end rebuilds it after the edits. */
+    wbuf base53;
+    wbuf_init(&base53);
+    chunk_build(&base53, 5, -3);
+    check(!base53.oom, "baseline chunk (5,-3) built");
+
+    /* --- edit semantics --- */
+    check(world_overlay_at(0, 64, 0) == -1, "no edit at spawn surface yet");
+    check(world_overlay_block_at(0, 64, 0) == BL_GRASS_BLOCK,
+          "generator shows through with no edit");
+    check(world_overlay_set(0, 64, 0, BL_AIR), "set: break the grass");
+    check(world_overlay_at(0, 64, 0) == BL_AIR, "edit reads back");
+    check(world_overlay_block_at(0, 64, 0) == BL_AIR,
+          "effective block = the edit");
+    check(world_overlay_block_at(1, 64, 1) == BL_GRASS_BLOCK,
+          "neighbouring blocks untouched");
+    check(world_overlay_set(0, 64, 0, 519), "re-edit accepted");
+    check(world_overlay_at(0, 64, 0) == 519, "re-edit replaces in place");
+    check(!world_overlay_set(0, WORLD_MAX_Y, 0, 1),
+          "y = WORLD_MAX_Y (above world) rejected");
+    check(!world_overlay_set(0, WORLD_MIN_Y - 1, 0, 1),
+          "y below the world rejected");
+    check(world_overlay_set(0, WORLD_MIN_Y, 0, BL_STONE),
+          "y = WORLD_MIN_Y accepted (bedrock layer editable)");
+    check(world_overlay_set(0, WORLD_MAX_Y - 1, 0, BL_STONE),
+          "y = WORLD_MAX_Y - 1 accepted (top air editable)");
+
+    /* --- the gather is per-chunk-column --- */
+    world_edit gathered[WORLD_OVERLAY_MAX];
+    size_t n = world_overlay_chunk_edits(0, 0, gathered, WORLD_OVERLAY_MAX);
+    check(n == 3, "chunk (0,0) gather: exactly the 3 edits");
+    check(world_overlay_chunk_edits(5, -3, gathered, WORLD_OVERLAY_MAX) == 0,
+          "chunk (5,-3) gather: nothing");
+
+    /* The generalization's OTHER direction: break the ENTIRE grass
+     * layer of chunk (1,0) — its section 8 must collapse from
+     * [grass, air] indirect back to single-value air. */
+    bool swept = true;
+    for (int lx = 0; lx < 16; lx++)
+        for (int lz = 0; lz < 16; lz++)
+            swept = swept && world_overlay_set(16 + lx, 64, lz, BL_AIR);
+    check(swept, "broke the whole grass layer of chunk (1,0) (256 edits)");
+    check(world_overlay_chunk_edits(1, 0, gathered, WORLD_OVERLAY_MAX) == 256,
+          "chunk (1,0) gather: all 256");
+
+    /* --- more edits, then the serializer generalization --- */
+    check(world_overlay_set(5, -40, 5, BL_AIR),
+          "E4: stone section loses a block (single -> indirect)");
+    check(world_overlay_set(5, 100, 5, 519),
+          "E5: all-air section gains a block (single -> indirect)");
+
+    wbuf w;
+    wbuf_init(&w);
+    chunk_build(&w, 0, 0);
+    check(!w.oom, "edited chunk (0,0) built");
+
+    int16_t solid;
+    tcontainer blk;
+    bool ok;
+
+    /* Section 0 (bedrock layer + stone): the edit (0,-64,0) -> stone
+     * swaps the palette's FIRST value (scan order: index 0 first), so
+     * the palette re-orders to [stone, bedrock] — first appearance
+     * wins — and the edited cell reads stone. */
+    ok = find_section(w.data, w.len, 0, &solid, &blk);
+    check(ok && blk.bits == 4 && blk.pal_len == 2
+          && blk.palette[0] == BL_STONE && blk.palette[1] == BL_BEDROCK
+          && solid == 4096 && blk.dlen == 256,
+          "sec 0: bedrock-layer edit re-orders the palette to [stone, bedrock]");
+    if (ok) {
+        unpack4(blk.data, blk.dlen, blk.palette, vals);
+        size_t bedrock = 0;
+        for (size_t i = 0; i < 4096; i++)
+            if (vals[i] == BL_BEDROCK)
+                bedrock++;
+        check(vals[0] == BL_STONE && vals[1] == BL_BEDROCK
+              && vals[256] == BL_STONE && bedrock == 255,
+              "sec 0: edited cell stone, the other 255 bedrock blocks remain");
+    }
+
+    /* Section 1 (was single-value stone): E4 makes it stone + air. */
+    ok = find_section(w.data, w.len, 1, &solid, &blk);
+    check(ok && blk.bits == 4 && blk.pal_len == 2
+          && blk.palette[0] == BL_STONE && blk.palette[1] == BL_AIR
+          && solid == 4095 && blk.dlen == 256,
+          "sec 1: single stone + one air -> indirect [stone, air], 4095 solid");
+    if (ok) {
+        unpack4(blk.data, blk.dlen, blk.palette, vals);
+        size_t idx = (size_t)(((-40) - (WORLD_MIN_Y + 16)) << 8 | (5 << 4) | 5);
+        check(vals[idx] == BL_AIR, "sec 1: the edited cell is air");
+        bool rest_stone = true;
+        for (size_t i = 0; i < 4096; i++)
+            if (vals[i] != (i == idx ? BL_AIR : BL_STONE))
+                rest_stone = false;
+        check(rest_stone, "sec 1: every other cell is still stone");
+    }
+
+    /* Section 8 (grass + air): E1' turned (0,64,0) into glass — the
+     * FIRST scanned value, so the palette leads with it. */
+    ok = find_section(w.data, w.len, 8, &solid, &blk);
+    check(ok && blk.bits == 4 && blk.pal_len == 3
+          && blk.palette[0] == 519 && blk.palette[1] == BL_GRASS_BLOCK
+          && blk.palette[2] == BL_AIR && solid == 256 && blk.dlen == 256,
+          "sec 8: glass edit -> [glass, grass, air], 256 solid");
+    if (ok) {
+        unpack4(blk.data, blk.dlen, blk.palette, vals);
+        check(vals[0] == 519 && vals[1] == BL_GRASS_BLOCK,
+              "sec 8: cell (0,64,0) is glass, its neighbour grass");
+    }
+
+    /* Section 10 (was single-value air): E5 adds glass. */
+    ok = find_section(w.data, w.len, 10, &solid, &blk);
+    check(ok && blk.bits == 4 && blk.pal_len == 2
+          && blk.palette[0] == BL_AIR && blk.palette[1] == 519
+          && solid == 1 && blk.dlen == 256,
+          "sec 10: air + one glass -> indirect [air, glass], 1 solid");
+    if (ok) {
+        unpack4(blk.data, blk.dlen, blk.palette, vals);
+        size_t idx = (size_t)((100 - (WORLD_MIN_Y + 160)) << 8 | (5 << 4) | 5);
+        check(vals[idx] == 519, "sec 10: the placed cell is glass");
+    }
+
+    /* Section 23 (was single-value air): the top-layer edit adds stone. */
+    ok = find_section(w.data, w.len, 23, &solid, &blk);
+    check(ok && blk.bits == 4 && blk.pal_len == 2
+          && blk.palette[0] == BL_AIR && blk.palette[1] == BL_STONE
+          && solid == 1,
+          "sec 23: air + one stone -> indirect [air, stone]");
+
+    /* Sections 2..7, 9, 11..22: untouched by any edit. */
+    ok = true;
+    for (int s = 2; s <= 7 && ok; s++) {
+        ok = find_section(w.data, w.len, s, &solid, &blk);
+        ok = ok && ((s >= 2 && s <= 6)
+                    ? (blk.bits == 0 && blk.pal_len == 1
+                       && blk.palette[0] == BL_STONE && solid == 4096)
+                    : (blk.bits == 4 && blk.pal_len == 2
+                       && blk.palette[0] == BL_STONE
+                       && blk.palette[1] == BL_DIRT && solid == 4096));
+    }
+    for (int s = 9; s <= 22 && ok; s += 1) {
+        if (s == 10)
+            continue;
+        ok = find_section(w.data, w.len, s, &solid, &blk);
+        ok = ok && blk.bits == 0 && blk.pal_len == 1
+             && blk.palette[0] == BL_AIR && solid == 0;
+    }
+    check(ok, "untouched sections keep their pristine container forms");
+
+    /* Chunk (1,0): the swept section 8 collapsed to single-value air;
+     * its other sections are untouched. */
+    wbuf w10;
+    wbuf_init(&w10);
+    chunk_build(&w10, 1, 0);
+    ok = find_section(w10.data, w10.len, 8, &solid, &blk);
+    check(ok && blk.bits == 0 && blk.pal_len == 1
+          && blk.palette[0] == BL_AIR && solid == 0,
+          "chunk (1,0) sec 8: whole-layer break collapses to single air");
+    ok = find_section(w10.data, w10.len, 1, &solid, &blk);
+    check(ok && blk.bits == 0 && blk.pal_len == 1
+          && blk.palette[0] == BL_STONE && solid == 4096,
+          "chunk (1,0) sec 1: untouched single stone");
+    wbuf_free(&w10);
+
+    /* --- locality: chunk (5,-3) is byte-identical before and after
+     * the edits in chunks (0,0) and (1,0). --- */
+    wbuf after53;
+    wbuf_init(&after53);
+    chunk_build(&after53, 5, -3);
+    bool same = after53.len == base53.len && !after53.oom;
+    for (size_t i = 0; same && i < base53.len; i++)
+        same = base53.data[i] == after53.data[i];
+    check(same, "edits elsewhere leave chunk (5,-3) byte-identical");
+    wbuf_free(&base53);
+    wbuf_free(&after53);
+    wbuf_free(&w);
+}
+
 int main(void)
 {
     test_world();
     test_bits();
     test_packet();
+    test_blockpos();
+    test_overlay(); /* LAST: the overlay is global and never cleared */
 
     printf("\n%d check(s), %d failure(s)\n", checks, failures);
     return failures ? 1 : 0;

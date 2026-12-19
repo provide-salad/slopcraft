@@ -19,8 +19,9 @@
 #include "config.h"
 #include "net.h"
 #include "packets.h"
+#include "script.h"
 
-#define DEFAULT_PORT 25565
+#define DEFAULT_PORT SLP_DEFAULT_PORT /* config.h: the built-in default */
 #define MAX_EVENTS 64
 
 /*
@@ -42,11 +43,13 @@ static void on_signal(int sig)
 static void usage(const char *argv0)
 {
     fprintf(stderr,
-        "slopcraft — a vibe-coded Minecraft server (M2: login + Join Game)\n"
+        "slopcraft — a vibe-coded Minecraft server\n"
         "\n"
         "usage: %s [-c configfile] [port]\n"
         "\n"
-        "  port              TCP port to listen on (default %d)\n"
+        "  port              TCP port to listen on (default %d; the config\n"
+        "                    file's 'port' key sets it too, and this\n"
+        "                    argument wins over the file)\n"
         "  -c, --config FILE read settings (MOTD, max players, messages)\n"
         "                    from FILE; without it, ./slopcraft.conf is\n"
         "                    used when present, built-in defaults otherwise\n",
@@ -108,9 +111,15 @@ int main(int argc, char **argv)
         slp_log("config: cannot read ./%s (%s) — built-in defaults",
                 SLP_CONFIG_PATH_DEFAULT, strerror(errno));
     }
-    slp_log("config: motd='%s', max_players=%d, welcome_message=%s",
+    slp_log("config: motd='%s', max_players=%d, gamemode=%s, welcome_message=%s",
             slp_cfg.motd, slp_cfg.max_players,
+            slp_cfg.gamemode == SLP_GAMEMODE_SURVIVAL ? "survival" : "creative",
             slp_cfg.welcome_message[0] ? slp_cfg.welcome_message : "(off)");
+
+    /* The CLI positional port wins over the config file's "port" key;
+     * with no argument, the file (or its built-in default) decides. */
+    if (!port_set)
+        port = slp_cfg.port;
 
     struct sigaction sa = {0};
     sa.sa_handler = on_signal;
@@ -133,10 +142,29 @@ int main(int argc, char **argv)
      */
     srand((unsigned)time(NULL));
 
+    /*
+     * M7: the script, when the config asks for one. Load/parse errors
+     * are FATAL: running without the script the operator named by path
+     * would be silent misbehavior (same philosophy as an unreadable
+     * explicit -c file). Errors from the loader itself were already
+     * logged through slp_host_packets.log.
+     */
+    if (slp_cfg.script_path[0]) {
+        if (!slp_script_init(srv, slp_cfg.script_path,
+                             &slp_host_packets)) {
+            fprintf(stderr, "slopcraft: script '%s' failed to load — "
+                    "see the log above\n", slp_cfg.script_path);
+            net_server_free(srv);
+            return 1;
+        }
+        slp_log("script: %s loaded", slp_cfg.script_path);
+    }
+
     slp_log("listening on 0.0.0.0:%d — Minecraft %s, protocol %d, offline mode",
             port, "1.20.1", 763);
-    slp_log("M3 milestone: login + Join Game + keep-alive + chunk streaming "
-            "(5x5 initial burst, stream-on-move)");
+    slp_log("M4a milestone: login + Join Game + keep-alive + chunk streaming "
+            "(render-distance window, stream-on-move) + player presence & "
+            "movement sync");
 
     struct epoll_event events[MAX_EVENTS];
     while (!g_stop) {

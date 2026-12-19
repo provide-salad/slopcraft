@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "net.h"
+#include "script.h"
 
 /*
  * Handle one length-delimited packet (payload = packet-ID VarInt + body).
@@ -34,5 +35,21 @@ void packets_handle(conn *c, const uint8_t *payload, size_t len);
  * bounded epoll_wait timeout so idle servers still wake up.
  */
 void packets_tick(net_server *s);
+
+/*
+ * M4a: a connection that had joined the world is being torn down
+ * (net_conn_free is the single teardown point). Tell everyone else:
+ * PlayerInfoRemove (0x39) + RemoveEntities (0x3e). No-op for
+ * connections that never made it into the world.
+ */
+void packets_player_leave(conn *c);
+
+/*
+ * M7: the slp_host implementation — every server action a script can
+ * ask for (say/msg/command/teleport/setblock/kick/log/block_name),
+ * built from the wire machinery in packets.c. main() passes it to
+ * slp_script_init() when slopcraft.conf has a `script` key.
+ */
+extern const slp_host slp_host_packets;
 
 #endif /* SLOPCRAFT_PACKETS_H */

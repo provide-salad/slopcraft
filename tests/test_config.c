@@ -68,6 +68,8 @@ int main(void)
                  "Slopcraft — a vibe-coded Minecraft server (M2: you're in!)") == 0,
           "default motd", cfg.motd);
     check(cfg.max_players == 20, "default max_players is 20", "");
+    check(cfg.port == SLP_DEFAULT_PORT, "default port is 25565", "");
+    check(cfg.gamemode == 1, "default gamemode is creative (1)", "");
     check(cfg.welcome_message[0] == '\0', "default welcome_message is off",
           cfg.welcome_message);
     check(strcmp(cfg.server_full_message, "The server is full!") == 0,
@@ -82,6 +84,8 @@ int main(void)
               "   # an indented comment\r\n"
               "motd = Test MOTD \"quoted\" \\back\r\n"
               "max_players=42\r\n"
+              "port = 25570\r\n"
+              "gamemode = survival\r\n"
               "welcome_message =    Welcome!   \r\n"
               "server_full_message = Nope, full.\r\n"),
           "test config file written", "");
@@ -89,6 +93,8 @@ int main(void)
     check(strcmp(cfg.motd, "Test MOTD \"quoted\" \\back") == 0,
           "motd keeps quotes/backslashes verbatim", cfg.motd);
     check(cfg.max_players == 42, "max_players=42 (no spaces around '=')", "");
+    check(cfg.port == 25570, "port = 25570 (spaced '=')", "");
+    check(cfg.gamemode == 0, "gamemode = survival -> 0", "expected 0");
     check(strcmp(cfg.welcome_message, "Welcome!") == 0,
           "values are trimmed", cfg.welcome_message);
     check(strcmp(cfg.server_full_message, "Nope, full.") == 0,
@@ -108,7 +114,7 @@ int main(void)
           "good key after garbage still applies", cfg.motd);
     check(cfg.max_players == 20, "untouched keys keep defaults", "");
 
-    /* ---- 4. max_players validation. ---- */
+    /* ---- 4. max_players / port validation (same 1-65535 rule). ---- */
     static const struct { const char *val; long want; } ints[] = {
         { "abc",      -1 },   /* -1 marks "must keep the default" */
         { "",         -1 },
@@ -131,6 +137,43 @@ int main(void)
         snprintf(detail, sizeof detail, "input '%s' -> %d", ints[i].val,
                  cfg.max_players);
         check(ok, "max_players validation", detail);
+    }
+    for (size_t i = 0; i < sizeof ints / sizeof ints[0]; i++) {
+        char line[64];
+        snprintf(line, sizeof line, "port = %s\n", ints[i].val);
+        config_init(&cfg);
+        write_file(line);
+        config_load_file(&cfg, TMP_PATH);
+        bool ok = (ints[i].want < 0) ? (cfg.port == SLP_DEFAULT_PORT)
+                                     : (cfg.port == ints[i].want);
+        char detail[48];
+        snprintf(detail, sizeof detail, "input '%s' -> %d", ints[i].val,
+                 cfg.port);
+        check(ok, "port validation", detail);
+    }
+
+    /* ---- 4b. gamemode validation (M6): two words, case-insensitive;
+     *       garbage keeps the previous value (the usual tolerance). ---- */
+    static const struct { const char *val; int want; } gms[] = {
+        { "survival",  0 },
+        { "SURVIVAL",  0 },
+        { "creative",  1 },
+        { "Creative",  1 },
+        { "banana",    -1 },   /* -1 marks "must keep the default" */
+        { "",          -1 },
+        { "0",         -1 },
+    };
+    for (size_t i = 0; i < sizeof gms / sizeof gms[0]; i++) {
+        char line[64];
+        snprintf(line, sizeof line, "gamemode = %s\n", gms[i].val);
+        config_init(&cfg);
+        write_file(line);
+        config_load_file(&cfg, TMP_PATH);
+        int want = (gms[i].want < 0) ? 1 : gms[i].want;
+        char detail[48];
+        snprintf(detail, sizeof detail, "input '%s' -> %d", gms[i].val,
+                 cfg.gamemode);
+        check(cfg.gamemode == want, "gamemode validation", detail);
     }
 
     /* ---- 5. Duplicate keys: last one wins. ---- */

@@ -10,6 +10,7 @@
 
 #include "nbt.h"
 #include "world.h"
+#include "world_overlay.h"
 
 /* ---------------- bit packing ---------------- */
 
@@ -51,6 +52,13 @@ void chunk_pack_bits(uint64_t *out, const uint32_t *values,
  * reference block" = 65, biased by +64 (the overworld minimum build
  * height) to 129 for every column. Capture-verified convention — see
  * protocol/1.20.1-chunk-data.md.
+ *
+ * M4b v1 limitation: edits do NOT move the heightmaps (vanilla would
+ * lower WORLD_SURFACE where the surface layer is broken, and raise
+ * MOTION_BLOCKING where a block is placed). The maps stay the pristine
+ * flat shape; clients tolerate the small lie (they use the maps for
+ * culling/spawning heuristics, not for collision). Real heightmap
+ * recomputation is M5+ material.
  */
 #define HM_FLAT_VALUE 129
 
@@ -92,34 +100,58 @@ static void write_container_single(wbuf *w, uint32_t value)
  *   VarInt data len (longs), data (longs, big-endian).
  *
  * `values` holds the 4096 global block-state ids, index
- * (y<<8)|(z<<4)|x. The flat world tops out at 2 distinct states per
- * section; the 16-entry palette cap is headroom, and blowing it means
- * world.h changed without this file being revisited.
+ * (y<<8)|(z<<4)|x. The pristine flat world tops out at 2 distinct
+ * states per section; player edits (M4b overlay) can add more, so the
+ * palette cap is headroom for that — blowing it means the world model
+ * changed without this file being revisited.
  */
-#define MAX_PALETTE 16
+#define MAX_PALETTE 64
 #define MAX_SECTION_LONGS 512 /* 4096 values at bits=4 -> 256; bits=8 -> 512 */
 
+/*
+ * One block section. `values` is filled from the flat generator, then
+ * the column's overlay edits (M4b) overwrite their positions — an edit
+ * is the last word on a block. The uniform/palette split below runs on
+ * the EDITED values, so a single-value section that gains a second
+ * state (break stone -> stone+air) automatically ships as an indirect
+ * container, and one that loses its variety (break the only grass in
+ * an otherwise-air section... or break the grass layer everywhere)
+ * collapses back to single-value. That generalization is the whole
+ * point: the container form is a pure function of the final values.
+ */
 static void chunk_write_block_section(wbuf *w, int cx, int cz, int sec,
-                                      uint32_t *values)
+                                      uint32_t *values,
+                                      const world_edit *edits, size_t n_edits)
 {
     int base_y = WORLD_MIN_Y + sec * 16;
-    size_t non_air = 0;
     size_t idx = 0;
 
     for (int ly = 0; ly < 16; ly++)
         for (int lz = 0; lz < 16; lz++)
-            for (int lx = 0; lx < 16; lx++) {
-                uint32_t id = (uint32_t)world_block_at(cx * 16 + lx,
-                                                       base_y + ly,
-                                                       cz * 16 + lz);
-                values[idx++] = id;
-                if (id != BL_AIR)
-                    non_air++;
-            }
+            for (int lx = 0; lx < 16; lx++)
+                values[idx++] = (uint32_t)world_block_at(cx * 16 + lx,
+                                                         base_y + ly,
+                                                         cz * 16 + lz);
+
+    /* Overlay edits for this column: keep the ones landing in this
+     * section, map to the section-local index, overwrite. */
+    for (size_t e = 0; e < n_edits; e++) {
+        int ly = edits[e].y - base_y;
+        if (ly < 0 || ly > 15)
+            continue;
+        size_t i = (size_t)((ly << 8) | ((edits[e].z & 15) << 4) |
+                            (edits[e].x & 15));
+        values[i] = edits[e].state;
+    }
+
+    size_t non_air = 0;
+    for (size_t i = 0; i < 4096; i++)
+        if (values[i] != BL_AIR)
+            non_air++;
 
     /* i16 BE: non-air block count (the wiki's definition — any block
-     * other than air/cave air/void air; the flat world has neither of
-     * the latter two, so "!= air" is exact here). */
+     * other than air/cave air/void air; edits only ever produce real
+     * blocks or air, so "!= air" is exact here). */
     wbuf_i16(w, (int16_t)non_air);
 
     /* Uniform section -> single-value container. */
@@ -191,12 +223,18 @@ static void chunk_write_biome_section(wbuf *w)
 }
 
 /* The chunkData blob: 24 interleaved (block + biome) section pairs,
- * bottom first, no tail (see chunk.h). */
+ * bottom first, no tail (see chunk.h). The column's overlay edits are
+ * gathered ONCE per build (one linear scan of the overlay — the v1
+ * cost model from PLAN.md) and handed to every section. */
 static void chunk_write_blob(wbuf *w, int cx, int cz)
 {
+    world_edit edits[WORLD_OVERLAY_MAX]; /* the cap bounds any column:
+                                          * this gather never truncates */
+    size_t n_edits = world_overlay_chunk_edits(cx, cz, edits,
+                                               WORLD_OVERLAY_MAX);
     uint32_t values[4096];
     for (int sec = 0; sec < WORLD_SECTIONS; sec++) {
-        chunk_write_block_section(w, cx, cz, sec, values);
+        chunk_write_block_section(w, cx, cz, sec, values, edits, n_edits);
         chunk_write_biome_section(w);
     }
 }
