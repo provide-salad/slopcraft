@@ -248,7 +248,7 @@ def login_to_play(c, name):
     server handed out."""
     handshake_login(c, name)
     pids = []
-    for _ in (0x03, 0x02, 0x28):
+    for _ in (0x02, 0x28):
         pid, body = c.read_packet(timeout=10)
         pids.append(pid)
         if pid == 0x02:  # Login Success {uuid[16], username, properties}
@@ -257,8 +257,10 @@ def login_to_play(c, name):
         if pid == 0x28:  # Join Game: first field is the entity id (i32)
             check(len(body) >= 4, "Join Game carries an entity id")
             c.entity_id = struct.unpack_from(">i", body, 0)[0]
-    check(pids == [0x03, 0x02, 0x28],
-          "login -> Set Compression -> Login Success -> Join Game", str(pids))
+    # Set Compression omitted at threshold -1 — vanilla parity.
+    check(pids == [0x02, 0x28],
+          "login -> Login Success -> Join Game (no Set Compression at -1)",
+          str(pids))
     check(c.uuid is not None and c.entity_id is not None,
           "uuid/entity id parsed from the login packets")
     c.send(packet(0x00, varint(1)))  # teleport_confirm
@@ -418,6 +420,17 @@ def expect_silence(c, forbidden, timeout=2.0, what=""):
         pid, _ = got
         check(pid not in forbidden,
               "%s: unexpected packet 0x%02x" % (what, pid))
+
+
+def read_real(c, what):
+    """The NEXT non-keep-alive packet — for strict ordering checks
+    (vanilla pairs 0x42 immediately after the move relay)."""
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        got = _pump(c, what)
+        if got is not None:
+            return got
+    raise Fail("timeout waiting for %s" % what)
 
 
 def collect_chunks(c, want, timeout=30.0, quiet=2.0):
@@ -583,6 +596,98 @@ def sc_move():
         b.close()
 
 
+def sc_head():
+    """Vanilla-faithful head-rotation relay: every player yaw change is
+    accompanied by an Entity Head Rotation (0x42: {varint eid, i8 headYaw})
+    IMMEDIATELY after the move relay. Capture-proven against 25599: the
+    real client turns a player's HEAD only from 0x42 — the MoveEntity
+    relays (0x2b/0x2c/0x2d) turn the BODY. Omitting 0x42 pins the head
+    at spawn yaw forever (the 2026-12 real-client report). The headYaw
+    byte is the SAME rot_quant_move byte the move relay carries."""
+    a, b = Conn(), Conn()
+    try:
+        login_to_play(a, "Turner")
+        login_to_play(b, "Watcher")
+
+        # B's buffer already holds A's join-time presence; consume it
+        # first so every packet below is a relay.
+        read_player_sync(b, a.entity_id, "join")
+
+        # --- rotation-only yaw change: 0x2d Rot, then 0x42 immediately ---
+        move_rot_pkt(a, 90.0, 0.0, 1)
+        eid, r, og = move_rot(read_until(
+            b, lambda pid, body: pid == 0x2d, what="Rot relay")[1])
+        check(eid == a.entity_id, "Rot relay carries A's entity id", eid)
+        check(r == (64, 0), "yaw 90 quantizes to byte 64", r)
+        check(og == 1, "Rot relay carries onGround", og)
+        hpid, hbody = read_real(b, "packet after Rot relay")
+        check(hpid == 0x42,
+              "packet immediately after the Rot relay is EntityHeadRotation "
+              "0x42 (vanilla order)", (hpid,))
+        eid2, off = read_varint_at(hbody, 0)
+        head = struct.unpack_from(">b", hbody, off)[0]
+        check(eid2 == a.entity_id, "0x42 carries A's entity id",
+              (eid2, a.entity_id))
+        check(head == 64, "0x42 headYaw equals the relay's quantized yaw", head)
+        # The sender never receives its own relays.
+        expect_silence(a, (0x2d, 0x42), 0.5, "no self-relay to the sender")
+
+        # --- pitch-only change: 0x2d, but NO 0x42 (0x42 carries yaw only) ---
+        move_rot_pkt(a, 90.0, 45.0, 1)
+        _, r, _ = move_rot(read_until(
+            b, lambda pid, body: pid == 0x2d, what="pitch-only Rot relay")[1])
+        check(r == (64, 32), "pitch 45 quantizes to byte 32", r)
+        expect_silence(b, (0x42,), 1.0, "pitch-only turn must not draw 0x42")
+
+        # --- pure move, yaw unchanged: 0x2b only, no 0x42 ---
+        move_pos_pkt(a, 9.0, 65.0, 8.0, 1)
+        _, d, _ = move_pos(read_until(
+            b, lambda pid, body: pid == 0x2b, what="Pos relay")[1])
+        check(d == (4096, 0, 0), "8.0 -> 9.0 relays as dx=4096 (x4096)", d)
+        expect_silence(b, (0x42,), 1.0,
+                       "move without yaw change must not draw 0x42")
+
+        # --- PosRot with yaw change: 0x2c, then 0x42 immediately ---
+        move_posrot_pkt(a, 9.5, 65.0, 8.0, 180.0, 0.0, 1)
+        _, d, r, og = move_posrot(read_until(
+            b, lambda pid, body: pid == 0x2c, what="PosRot relay")[1])
+        check(d == (2048, 0, 0), "9.0 -> 9.5 relays as dx=2048", d)
+        check(r == (-128, 0), "yaw 180 wraps to byte -128", r)
+        hpid, hbody = read_real(b, "packet after PosRot relay")
+        check(hpid == 0x42,
+              "packet immediately after the PosRot relay is 0x42", (hpid,))
+        eid2, off = read_varint_at(hbody, 0)
+        head = struct.unpack_from(">b", hbody, off)[0]
+        check(eid2 == a.entity_id and head == -128,
+              "0x42 carries A's eid and the wrapped yaw byte -128",
+              (eid2, head))
+
+        # --- identical rotation resent: NOTHING at all (no 0x2d, no 0x42) ---
+        move_rot_pkt(a, 180.0, 0.0, 1)
+        expect_silence(b, (0x2b, 0x2c, 0x2d, 0x42), 1.5,
+                       "identical rotation must not relay")
+
+        # --- negative yaw: -90 quantizes to byte -64, 0x42 follows ---
+        move_rot_pkt(a, -90.0, 0.0, 1)
+        _, r, _ = move_rot(read_until(
+            b, lambda pid, body: pid == 0x2d,
+            what="negative-yaw Rot relay")[1])
+        check(r == (-64, 0), "yaw -90 quantizes to byte -64", r)
+        hpid, hbody = read_real(b, "packet after negative-yaw Rot relay")
+        check(hpid == 0x42, "negative yaw draws 0x42 too", (hpid,))
+        eid2, off = read_varint_at(hbody, 0)
+        head = struct.unpack_from(">b", hbody, off)[0]
+        check(eid2 == a.entity_id and head == -64,
+              "0x42 headYaw matches the relay byte -64", (eid2, head))
+
+        print("[PASS] head: every yaw change draws an adjacent 0x42 with the "
+              "same quantized byte; pitch-only, move-only and unchanged "
+              "rotation draw nothing")
+    finally:
+        a.close()
+        b.close()
+
+
 def sc_late_join():
     """C joins after A and B: C receives both (with A's CURRENT
     position), A and B each receive C's."""
@@ -714,6 +819,7 @@ def sc_stream_regression():
 
 def main():
     scenarios = [("presence", sc_presence), ("move", sc_move),
+                 ("head", sc_head),
                  ("late_join", sc_late_join), ("leave", sc_leave),
                  ("stream_regression", sc_stream_regression)]
     failures = 0

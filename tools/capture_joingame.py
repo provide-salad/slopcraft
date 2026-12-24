@@ -18,8 +18,10 @@ Artifacts written next to the CWD (override with --outdir):
 These artifacts are OPTIONAL dev inputs now: no test reads them from the
 tree anymore (codec fidelity is guarded by golden fingerprints — length +
 digest — in tests/test_nbt.c and tests/test_m2_login.py). The original
-2026-12 captures are in git history at c975d7f^. A fresh capture is only
-needed to re-derive the fingerprints or regenerate the codec builder.
+2026-12 captures were at c975d7f^, but that commit is a documented
+ghost (PLAN.md: the pre-squash objects are unrecoverable), so they are
+not retrievable from git; a fresh capture is needed to re-derive the
+fingerprints or regenerate the codec builder.
 
 The NBT walker handles every tag type; it only needs to find the *extent*
 of the codec blob, not interpret it.

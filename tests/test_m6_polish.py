@@ -114,12 +114,14 @@ def login_with_entity(c, name):
     t.handshake_login(c, name)
     entity_id = None
     pids = []
-    for _ in range(3):
+    for _ in range(2):
         pid, body = c.read_packet(timeout=10)
         pids.append(pid)
         if pid == 0x28:
             entity_id = struct.unpack_from(">i", body, 0)[0]
-    check(pids == [0x03, 0x02, 0x28], "login flow", str(pids))
+    # Set Compression omitted at threshold -1 — vanilla parity.
+    check(pids == [0x02, 0x28], "login flow (no Set Compression at -1)",
+          str(pids))
     check(entity_id is not None and entity_id > 0, "Join Game entityId",
           entity_id)
     c.send(t.packet(0x00, t.varint(1)))  # teleport_confirm

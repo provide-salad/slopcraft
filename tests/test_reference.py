@@ -10,14 +10,18 @@ packet framing, varints, the NBT walker, the login dance, keep-alive handling
 (port 25565) the same checks prove we conform.
 
 Only protocol-universal behavior is asserted here. Slopcraft's own choices
-(MOTD text, favicon, creative mode, spawn 8/65/8, always sending Set
-Compression) are pinned by test_m1.py / test_m2_login.py instead.
+(MOTD text, favicon, creative mode, spawn 8/65/8) are pinned by
+test_m1.py / test_m2_login.py instead. Set Compression is no longer a
+slopcraft-only choice: at threshold -1 BOTH servers omit it (vanilla
+parity, aligned 2026-12-19), so the login phase here tolerates its
+absence and fails if a threshold other than -1 ever rides it.
 
 Legal differences between the two servers, observed in the vanilla capture
 (sequence.json) and tolerated here:
-  - vanilla omits Set Compression when the threshold is -1; we always send it.
   - join-sequence ordering differs; this suite scans play packets by id.
   - vanilla streams chunks/positions after join; we don't (yet — M3).
+  (Set Compression used to be a third — vanilla omits it at threshold -1,
+  slopcraft always sent it — but slopcraft now omits it too.)
 
 usage:
   tools/run_testserver.sh start                        # vanilla on :25599
@@ -345,8 +349,10 @@ def phase_login_join_keepalive():
     c.send(packet(0x00, hs))
     c.send(packet(0x00, string(name) + b"\x00"))  # login_start, option<UUID> absent
 
-    # LOGIN state: Set Compression is optional at threshold -1 (vanilla
-    # omits it, we always send it), then Login Success.
+    # LOGIN state: at threshold -1 BOTH servers omit Set Compression
+    # (vanilla parity, aligned 2026-12-19) — Login Success is the first
+    # packet. The 0x03 branch is a safety net: if a server ever sends it,
+    # the threshold must still be -1.
     saw_compress = False
     while True:
         try:
@@ -367,8 +373,8 @@ def phase_login_join_keepalive():
         else:
             check("unexpected login-state packet", False, f"0x{pid:02x}")
             return
-    print(f"    (Set Compression {'sent' if saw_compress else 'omitted'}"
-          " — both legal at threshold -1)")
+    print(f"    (Set Compression {'UNEXPECTED at -1' if saw_compress else 'omitted, vanilla parity'}"
+          ")")
 
     cur = Cursor(body)
     uuid = cur.uuid16()

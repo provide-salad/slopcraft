@@ -2,6 +2,9 @@
 
 """M6 commands test: ChatCommand (c2s 0x04) semantics.
 
+Since M10 the six commands live in scripts/commands.slp — this suite
+REQUIRES a server with the script loaded (`make run-scripted`); a
+scriptless server fails the preflight loudly.
 Reply shapes capture-pinned against vanilla 1.20.1 (25599) on
 2026-12-16 — see the command block comment in packets.c.
 
@@ -23,14 +26,17 @@ Scenarios:
               (command.unknown.command + the underlined usage line);
               B hears nothing. "/say" with no message is the captured
               INCOMPLETE shape (plain prefix, no underline).
-  gamemode  — capture-pinned 2026-12-16: per mode the actor gets 0x34
-              {flags, 0.05, 0.1} (creative 0x0d, spectator 0x07,
-              survival 0x00), then 0x3a {mask 4, count 1, uuid, mode}
-              — which EVERYONE joined gets, actor included — then the
-              0x64 success. B never hears the 0x34/0x64. "gamemode
-              bogus" gets vanilla's enum-argument pair (argument.
-              gamemode.invalid + the "..." line); bare "gamemode" the
-              incomplete pair.
+  gamemode  — capture-pinned 2026-12-21 (two-bot capture, every mode):
+              per mode the actor gets the wire 0x34 {flags, 0.05, 0.1}
+              (creative 0x0d, spectator 0x07, survival 0x00) TWICE
+              (byte-identical — vanilla's mode-transition sync), the
+              world-wide 0x3a {mask 4, count 1, uuid, mode} (actor
+              included), 0x1f {reason 3, f32 mode} to the actor, then
+              the second 0x34, then the 0x64 success. B never hears
+              the 0x34/0x1f/0x64. A no-op (mode unchanged) is SILENT —
+              vanilla sends nothing. "gamemode bogus" gets vanilla's
+              enum-argument pair (argument.gamemode.invalid + the
+              "..." line); bare "gamemode" the incomplete pair.
   time      — "time set night" replies {"translate":
               "commands.time.set","with":["13000"]} (a STRING) and
               pushes 0x5e world-wide immediately; "time set 20000"
@@ -98,6 +104,30 @@ def name_card(obj_name, who_name):
 
 
 # ---------------- scenarios ----------------
+
+def preflight():
+    """M10: the six commands live in scripts/commands.slp — this suite
+    REQUIRES a server with the script loaded (`make run-scripted`). A
+    scriptless server answers /list with the unknown-command pair;
+    say so loudly here instead of failing twenty shape checks."""
+    a = t.Conn()
+    try:
+        t.login_to_play(a, "Preflight")
+        drain_chats(a, 1.0, "preflight/drain")
+        a.chat_command("list")
+        objs = drain_chats(a, 2.5, "preflight/probe")
+        blob = json.dumps(objs)
+        if "command.unknown.command" in blob:
+            raise t.Fail("server has NO SCRIPT loaded — the six commands "
+                         "live in scripts/commands.slp; restart it with "
+                         "'make run-scripted' (M10)")
+        if "commands.list.players" not in blob:
+            raise t.Fail("preflight: /list got no scripted reply — is "
+                         "scripts/commands.slp loaded at all?")
+        print("[PASS] preflight: the server runs scripts/commands.slp")
+    finally:
+        a.close()
+
 
 def sc_list():
     a, b = t.Conn(), t.Conn()
@@ -330,12 +360,15 @@ def reply_64(c, seconds, what):
 
 
 def sc_gamemode():
-    """The /gamemode round-trip, capture-pinned (2026-12-16): per mode
-    the actor gets 0x34 {flags, 0.05, 0.1} with the captured flags
-    (creative 0x0d, spectator 0x07, survival/adventure 0x00), then
-    0x3a {mask 4, count 1, uuid, mode} — which EVERYONE joined gets,
-    the actor included — then the 0x64 success. B never hears the
-    0x34/0x64. Bad/missing modes get their captured error shapes."""
+    """The /gamemode round-trip, capture-pinned (2026-12-21, two-bot
+    capture on the vanilla reference — every mode): per mode the actor
+    gets the captured wire 0x34 {flags, 0.05, 0.1} (twice — the second
+    is vanilla's byte-identical mode-transition sync), the world-wide
+    0x3a {mask 4, count 1, uuid, mode} (actor included), 0x1f
+    {reason 3, f32 mode} to the actor, then the second 0x34, then the
+    0x64 success. B never hears the 0x34/0x1f/0x64. A no-op (mode
+    unchanged) is SILENT in vanilla — nothing on the wire. Bad/missing
+    modes get their captured error shapes."""
     a, b = t.Conn(), t.Conn()
     try:
         t.login_to_play(a, "GmBoss")
@@ -350,14 +383,25 @@ def sc_gamemode():
         ]
         for word, flags, gm_id, mode_name in rounds:
             a.chat_command("gamemode " + word)
-            got_a = collect(a, 2.5, (0x64, 0x34, 0x3a), "gm/a-" + word)
-            got_b = collect(b, 2.0, (0x34, 0x3a, 0x64), "gm/b-" + word)
+            got_a = collect(a, 2.5, (0x64, 0x34, 0x3a, 0x1f), "gm/a-" + word)
+            got_b = collect(b, 2.0, (0x34, 0x3a, 0x64, 0x1f), "gm/b-" + word)
+
+            # the captured wire order: 0x34, 0x3a, 0x1f, 0x34, 0x64
+            check([p for p, _ in got_a] == [0x34, 0x3a, 0x1f, 0x34, 0x64],
+                  "gamemode %s: wire order 0x34/0x3a/0x1f/0x34/0x64" % word,
+                  [p for p, _ in got_a])
 
             abils = [body for p, body in got_a if p == 0x34]
             want = bytes([flags]) + bytes.fromhex("3d4ccccd3dcccccd")
-            check(len(abils) == 1 and abils[0] == want,
-                  "gamemode %s: 0x34 %02x + speeds" % (word, flags),
+            check(len(abils) == 2 and abils[0] == want and abils[1] == want,
+                  "gamemode %s: 0x34 %02x + speeds (twice)" % (word, flags),
                   [x.hex() for x in abils])
+
+            gs = [body for p, body in got_a if p == 0x1f]
+            want_gs = bytes([3]) + struct.pack(">f", float(gm_id))
+            check(len(gs) == 1 and gs[0] == want_gs,
+                  "gamemode %s: 0x1f reason 3 + f32 mode" % word,
+                  [x.hex() for x in gs])
 
             infos_a = [body for p, body in got_a if p == 0x3a]
             check(len(infos_a) == 1, "gamemode %s: actor gets the 0x3a"
@@ -383,9 +427,19 @@ def sc_gamemode():
             check(succ == [{"translate": "commands.gamemode.success.self",
                             "with": [{"translate": "gameMode." + mode_name}]}],
                   "gamemode %s: success message" % word, succ)
-            check([p for p, _ in got_b if p in (0x34, 0x64)] == [],
-                  "gamemode %s: B hears no abilities/success" % word,
+            check([p for p, _ in got_b if p in (0x34, 0x1f, 0x64)] == [],
+                  "gamemode %s: B hears no abilities/game_state/success"
+                  % word,
                   [p for p, _ in got_b])
+
+        # no-op: vanilla is SILENT when the mode is unchanged (captured
+        # 2026-12-21). a is in spectator after the rounds; /gamemode
+        # spectator must produce NOTHING (no wire, no success).
+        drain_chats(a, 1.0, "gm/noop-drain")
+        a.chat_command("gamemode spectator")
+        got_noop = collect(a, 2.0, (0x64, 0x34, 0x3a, 0x1f), "gm/a-noop")
+        check(got_noop == [], "gamemode spectator (no-op): vanilla silence",
+              [p for p, _ in got_noop])
 
         # bad mode: vanilla's enum-argument pair (no gray wrapper, no
         # click event — captured verbatim)
@@ -412,8 +466,9 @@ def sc_gamemode():
         wrap = objs[1].get("extra", [{}])[0]
         check(wrap.get("extra", [{}])[0] == {"text": "gamemode"},
               "bare gamemode: plain prefix", wrap)
-        print("[PASS] gamemode: captured 0x34/0x3a/0x64 per mode, world-"
-              "wide 0x3a, private abilities/success, captured error pairs")
+        print("[PASS] gamemode: captured 0x34/0x3a/0x1f/0x34/0x64 wire, "
+              "world-wide 0x3a, private abilities/game_state/success, "
+              "no-op silence, captured error pairs")
     finally:
         a.close()
         b.close()
@@ -524,6 +579,11 @@ def sc_time():
 
 
 def main():
+    try:
+        preflight()
+    except (t.Fail, AssertionError) as e:
+        print("[FAIL] (preflight) %s" % e)
+        sys.exit(1)
     scenarios = [("list", sc_list), ("say", sc_say),
                  ("help", sc_help), ("unknown", sc_unknown),
                  ("survives", sc_survives),

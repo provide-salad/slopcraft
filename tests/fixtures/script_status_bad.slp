@@ -1,0 +1,6 @@
+# M32 fixture: claims INVALID JSON — the bridge must refuse it, log
+# the refusal ("invalid status JSON"), and serve the built-in default
+# (fail-open: a script string bug never reaches a client).
+on status() {
+    return "{\"version\": broken"
+}

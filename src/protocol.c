@@ -159,6 +159,15 @@ bool wbuf_uuid(wbuf *w, const uint8_t u[16])
     return wbuf_bytes(w, u, 16);
 }
 
+/*
+ * VarInt length prefix + raw UTF-8 bytes. The prefix is a uint32 VarInt:
+ * a strlen over UINT32_MAX would silently truncate it. Unreachable here —
+ * wire-input strings are capped on read (the 256-byte chat cap), MOTD and
+ * script strings are bounded by their sources — and reader_string rejects
+ * any prefix larger than the buffer, so the read side stays honest. See
+ * the protocol.h note; documented rather than defended (an unreachable
+ * path gets a comment, not untestable guard code).
+ */
 bool wbuf_string(wbuf *w, const char *s)
 {
     size_t len = strlen(s);
@@ -239,7 +248,15 @@ bool reader_f64(reader *r, double *out)
 /*
  * Shared VarInt/VarLong decoder. max_bytes caps the encoding length;
  * on failure the cursor is restored so callers can treat a bad packet
- * as "nothing consumed".
+ * as "nothing consumed". Also rejects MAGNITUDE overflow: a 7-bit
+ * group at `shift` must fit in the uint64 — only possible when
+ * shift > 57 do all 7 bits not fit, and the group's top bits must
+ * then be zero. VarInt (max 5 bytes, shift <= 28) never trips this;
+ * its caller's magnitude check catches the rest. VarLong's 10th byte
+ * (shift 63) may carry at most ONE bit — 0x02+ means the encoding
+ * represents a value >= 2^64, i.e. malformed: reject loudly instead
+ * of silently shifting bits out of the uint64 (that was the old
+ * behavior — a wrong truncated value, worse than a cursor drift).
  */
 static bool reader_var(reader *r, uint64_t *out, int max_bytes)
 {
@@ -252,7 +269,12 @@ static bool reader_var(reader *r, uint64_t *out, int max_bytes)
             r->pos = save;
             return false;
         }
-        v |= (uint64_t)(b & 0x7F) << shift;
+        uint8_t grp = (uint8_t)(b & 0x7F);
+        if (shift > 57 && grp >= (1u << (64 - shift))) {
+            r->pos = save; /* group's bits exceed uint64 */
+            return false;
+        }
+        v |= (uint64_t)grp << shift;
         if ((b & 0x80) == 0) {
             *out = v;
             return true;
@@ -266,10 +288,15 @@ static bool reader_var(reader *r, uint64_t *out, int max_bytes)
 bool reader_varint(reader *r, uint32_t *out)
 {
     uint64_t v = 0;
+    size_t save = r->pos;
     if (!reader_var(r, &v, 5))
+        return false; /* reader_var already restored the cursor */
+    if (v > 0xFFFFFFFFu) { /* 5th byte carried bits we can't represent */
+        r->pos = save; /* restore, per the header's "never half-consumed"
+                        * contract — this branch is the one reader_var's
+                        * own save/restore can't cover (it succeeded). */
         return false;
-    if (v > 0xFFFFFFFFu) /* 5th byte carried bits we can't represent */
-        return false;
+    }
     *out = (uint32_t)v;
     return true;
 }

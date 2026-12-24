@@ -10,15 +10,21 @@ what tests/test_m3_chunks.py pins:
    re-centers the window; jumping back to spawn re-sends the spawn 5x5
    (the skip-set is only the previous window — resends are legal and
    must be byte-identical).
-3. Slow drift inside the window = quiet; a single out-of-window jump
-   streams exactly the new-window-minus-old-window set.
+3. Drift WITHIN a chunk is quiet; a drift CROSSING a chunk boundary
+   streams the entering column (the pre-fix "quiet inside window"
+   behavior left void ahead); a single big jump streams exactly the
+   new-window-minus-skip-set columns.
 
 Wire conventions mirror tests/test_m3_chunks.py (0x14 position,
 teleport_confirm varint(1), keep-alive acks). Chunk coords = the first
 8 body bytes (big-endian int32 pair) — full format validation lives in
 the M3 suite; here we only check WHICH columns arrive WHEN.
 
-Usage:  ./slopcraft &   then   python3 tests/test_m3_stress.py
+Usage:  ./slopcraft &   then   python3 tests/test_m3_stress.py [host] [port]
+        (defaults 127.0.0.1 / 25565; the port comes from argv[2] — this
+        suite does NOT read TARGET_PORT, unlike most of the wire suites,
+        so `TARGET_PORT=N python3 tests/test_m3_stress.py` still hits
+        25565. Pass the port as argv[2] to retarget it.)
 """
 import socket
 import struct
@@ -124,10 +130,11 @@ class Conn:
         self.send(packet(0x00, hs))
         self.send(packet(0x00, string(self.name) + b'\x00'))
         pids = []
-        for _ in range(3):
+        for _ in range(2):
             pid, _body = self.read_packet(timeout=10)
             pids.append(pid)
-        if pids != [0x03, 0x02, 0x28]:
+        # Set Compression omitted at threshold -1 — vanilla parity.
+        if pids != [0x02, 0x28]:
             raise RuntimeError('login sequence wrong: %s' % pids)
         self.send(packet(0x00, varint(1)))          # teleport_confirm
 
@@ -237,11 +244,14 @@ def scenario_teleports():
         check(all(j3[k] == first[k] for k in j3),
               're-sent spawn chunks byte-identical to the first burst')
 
-        # Sanity: still alive and responsive — drift to chunk (1, 0),
-        # inside the re-centered window: quiet.
+        # Sanity: still alive and responsive — drift CROSSING to chunk
+        # (1, 0) streams the entering column x=3 (5 chunks). (Within the
+        # same chunk it would be quiet; crossing always streams the delta.)
         c.move(24.5, 65.0, 8.5)
         j4 = c.collect_chunks(25, quiet=1.5)
-        check(len(j4) == 0, 'post-jump drift inside window: quiet')
+        check(set(j4) == {(3, z) for z in range(-2, 3)},
+              'post-jump drift crossing to chunk (1,0): entering column '
+              'x=3 (%d chunks)' % len(j4))
     except Exception as e:                          # noqa: BLE001
         check(False, 'teleport scenario: %r' % e)
     finally:
@@ -257,13 +267,22 @@ def scenario_drift():
         first = c.collect_chunks(25)
         check(set(first) == window((0, 0)), 'initial burst = 5x5 around spawn')
 
-        # Drift to chunk (1, 0): inside the window -> quiet.
+        # Wiggle WITHIN chunk 0 (same chunk): quiet — window unchanged.
+        c.move(12.5, 65.0, 8.5)
+        d0 = c.collect_chunks(25, quiet=1.5)
+        check(len(d0) == 0, 'drift within the same chunk: no new chunks')
+
+        # Drift CROSSING to chunk (1, 0): a 1-chunk crossing streams the
+        # one entering column x=3 (5 chunks).
         c.move(24.5, 65.0, 8.5)
         d1 = c.collect_chunks(25, quiet=1.5)
-        check(len(d1) == 0, 'drift inside window: no new chunks')
+        check(set(d1) == {(3, z) for z in range(-2, 3)},
+              'drift crossing to chunk (1,0): entering column x=3 '
+              '(%d chunks)' % len(d1))
 
         # One big jump to chunk (6, 0): new window x 4..8 has zero
-        # overlap with old x -2..2 -> exactly 25 chunks, cx 4..8.
+        # overlap with the skip-set (x -1..3 after the crossing) ->
+        # exactly 25 chunks, cx 4..8.
         c.move(96.5, 65.0, 8.5)
         d2 = c.collect_chunks(25)
         check(set(d2) == window((6, 0)),

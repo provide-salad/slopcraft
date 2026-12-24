@@ -10,9 +10,10 @@ import sys
 import time
 
 # TARGET_HOST/TARGET_PORT retarget the suite at any server (defaults:
-# slopcraft). Note: test 4 pins SLOPCRAFT's "always send Set Compression"
-# behavior — the reference vanilla server omits that packet at threshold
-# -1, so for cross-server conformance run tests/test_reference.py.
+# slopcraft). Test 4 pins the vanilla-parity login shape: Set
+# Compression is OMITTED at threshold -1 (vanilla emits it only when
+# threshold >= 0), so Login Success is the first packet after
+# login_start.
 HOST = os.environ.get("TARGET_HOST", "127.0.0.1")
 PORT = int(os.environ.get("TARGET_PORT", "25565"))
 FAILURES = []
@@ -184,12 +185,12 @@ def test_login_accepted():
         check("no immediate login disconnect", False, str(e))
     c.s.settimeout(5)
     # ...and login_start {username, option<UUID>=absent} is now answered
-    # with Set Compression: threshold -1, fixed bytes ff ff ff ff 0f.
+    # with Login Success — Set Compression is OMITTED at threshold -1
+    # (vanilla parity: vanilla emits it only when threshold >= 0).
     c.send(packet(0x00, string("TestPlayer") + b"\x00"))
     pid, body = c.read_packet()
-    check("login_start answered with Set Compression (0x03)", pid == 0x03, f"got 0x{pid:02x}")
-    check("compression threshold is -1 (ff ff ff ff 0f)",
-          body == b"\xff\xff\xff\xff\x0f", body.hex())
+    check("login_start answered with Login Success (0x02), no Set Compression at -1",
+          pid == 0x02, f"got 0x{pid:02x}")
     c.close()
 
 

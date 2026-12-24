@@ -4,6 +4,9 @@
   "private": true,
   "description": "node deps for tools/validate_prismarine.js (third-party chunk validation)",
   "dependencies": {
-    "prismarine-chunk": "^1.41.0"
+    "minecraft-data": "^3.120.0",
+    "mineflayer": "^4.25.0",
+    "prismarine-chunk": "^1.41.0",
+    "uuid-1345": "^1.0.2"
   }
 }

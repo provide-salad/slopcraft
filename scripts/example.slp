@@ -6,8 +6,10 @@
 #
 # ...and restarting. The file is loaded once at startup; a parse
 # error is FATAL (the server refuses to start with a broken script —
-# a silently disabled script is worse than a loud failure). There is
-# no hot reload in v1.
+# a silently disabled script is worse than a loud failure). Hot
+# reload exists since M12: SIGHUP, /reload, or reload() re-reads the
+# file at the next tick boundary, and a broken edit keeps the old
+# script (docs/SCRIPTING.md, "Hot reload").
 #
 # Full language reference: docs/SCRIPTING.md
 
@@ -75,13 +77,16 @@ on chat(p, message) {
 }
 
 on command(p, cmd) {
-    # give()/gamemode() ride the REAL command table, so a bad item or
-    # mode fails with exactly the message /give would show.
+    # M10: give() rides the give CORE directly — a bad item or count
+    # is a loud SCRIPT error (file:line in the log) and the handler
+    # stops there, so the torches go last: the kit lands, the message
+    # lands, and the failed torch still shows what "fails loudly"
+    # means now.
     if (cmd == "kit") {
         give(p, "stone", 64)
         give(p, "oak_planks", 32)
-        give(p, "torch", 16)   # not in the item table — fails loudly
         msg(p, "Kit delivered (except the torches — see why?)")
+        give(p, "torch", 16)   # not in the item table — fails loudly
     }
 }
 

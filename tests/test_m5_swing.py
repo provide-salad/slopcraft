@@ -155,7 +155,7 @@ def login_to_play(c, name):
     """handshake + login_start + teleport_confirm through Join Game."""
     handshake_login(c, name)
     pids = []
-    for _ in (0x03, 0x02, 0x28):
+    for _ in (0x02, 0x28):
         pid, body = c.read_packet(timeout=10)
         pids.append(pid)
         if pid == 0x28:
@@ -163,8 +163,10 @@ def login_to_play(c, name):
             check(c.entity_id > 0, "Join Game carries a positive entity id",
                   c.entity_id)
             c.send(packet(0x00, varint(1)))  # teleport_confirm
-    check(pids == [0x03, 0x02, 0x28],
-          "login -> Set Compression -> Login Success -> Join Game", str(pids))
+    # Set Compression omitted at threshold -1 — vanilla parity.
+    check(pids == [0x02, 0x28],
+          "login -> Login Success -> Join Game (no Set Compression at -1)",
+          str(pids))
 
 
 # ---------------- readers ----------------

@@ -1,0 +1,5 @@
+# M32 fixture: the status handler returns a non-string (true) — no
+# claim; the built-in default serves. (Only a STRING return claims.)
+on status() {
+    return true
+}

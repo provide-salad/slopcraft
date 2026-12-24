@@ -41,7 +41,13 @@ bool wbuf_f64(wbuf *w, double v);        /* IEEE-754 big-endian */
 bool wbuf_varint(wbuf *w, uint32_t v);
 bool wbuf_varlong(wbuf *w, uint64_t v);
 bool wbuf_bytes(wbuf *w, const void *data, size_t len);
-bool wbuf_string(wbuf *w, const char *s); /* VarInt length + raw UTF-8 bytes */
+bool wbuf_string(wbuf *w, const char *s); /* VarInt length + raw UTF-8 bytes.
+    NOTE: the length prefix is a VarInt (uint32). A string longer than
+    UINT32_MAX would silently truncate that prefix — no slopcraft caller
+    produces one (wire-input strings are capped on read, e.g. the 256-byte
+    chat cap; MOTD/script strings are bounded by their sources), and the
+    reader rejects any length prefix larger than the buffer. Documented,
+    not defended: an unreachable path gets a comment, not untestable code. */
 bool wbuf_bool(wbuf *w, bool v);          /* a single 0x00/0x01 byte */
 bool wbuf_uuid(wbuf *w, const uint8_t u[16]); /* 16 raw bytes, no dashes */
 

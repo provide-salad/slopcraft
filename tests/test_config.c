@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,10 +71,24 @@ int main(void)
     check(cfg.max_players == 20, "default max_players is 20", "");
     check(cfg.port == SLP_DEFAULT_PORT, "default port is 25565", "");
     check(cfg.gamemode == 1, "default gamemode is creative (1)", "");
+    check(cfg.compression_threshold == -1,
+          "default compression_threshold is -1 (off)", "");
     check(cfg.welcome_message[0] == '\0', "default welcome_message is off",
           cfg.welcome_message);
     check(strcmp(cfg.server_full_message, "The server is full!") == 0,
           "default server_full_message", cfg.server_full_message);
+    check(cfg.script_path[0] == '\0', "default script is off",
+          cfg.script_path);
+    check(cfg.script_engine[0] == '\0',
+          "default script_engine is empty (= the libslp.so default)",
+          cfg.script_engine);
+    check(cfg.world_seed == 0, "default world_seed is 0", "");
+    check(!cfg.world_seeded, "default world_type is flat", "");
+    check(cfg.world_save_path[0] == '\0',
+          "default world_save is empty (= persistence off)", "");
+    check(cfg.player_save_path[0] == '\0',
+          "default player_save is empty (= persistence off)", "");
+    check(!cfg.encryption, "default encryption is off (plaintext wire)", "");
 
     /* ---- 2. A realistic file: comments, blank lines, loose '=',
      *       quotes and backslashes in values, CRLF endings. ---- */
@@ -87,7 +102,14 @@ int main(void)
               "port = 25570\r\n"
               "gamemode = survival\r\n"
               "welcome_message =    Welcome!   \r\n"
-              "server_full_message = Nope, full.\r\n"),
+              "server_full_message = Nope, full.\r\n"
+              "script = scripts/example.slp\r\n"
+              "script_engine = ./build/libslp.so\r\n"
+              "world_type = seeded\r\n"
+              "world_seed = -9223372036854775808\r\n"
+              "world_save = ./world-overlay.bin\r\n"
+              "player_save = ./player-records.bin\r\n"
+              "encryption = on\r\n"),
           "test config file written", "");
     check(config_load_file(&cfg, TMP_PATH), "realistic config loads", "");
     check(strcmp(cfg.motd, "Test MOTD \"quoted\" \\back") == 0,
@@ -99,6 +121,18 @@ int main(void)
           "values are trimmed", cfg.welcome_message);
     check(strcmp(cfg.server_full_message, "Nope, full.") == 0,
           "server_full_message parsed", cfg.server_full_message);
+    check(strcmp(cfg.script_path, "scripts/example.slp") == 0,
+          "script parsed", cfg.script_path);
+    check(strcmp(cfg.script_engine, "./build/libslp.so") == 0,
+          "script_engine parsed (slashes kept)", cfg.script_engine);
+    check(cfg.world_seeded, "world_type = seeded parsed", "");
+    check(cfg.world_seed == INT64_MIN,
+          "world_seed = INT64_MIN parsed (any int64 is legal)", "");
+    check(strcmp(cfg.world_save_path, "./world-overlay.bin") == 0,
+          "world_save parsed (slashes kept)", cfg.world_save_path);
+    check(strcmp(cfg.player_save_path, "./player-records.bin") == 0,
+          "player_save parsed (slashes kept)", cfg.player_save_path);
+    check(cfg.encryption, "encryption = on parsed", "");
 
     /* ---- 3. Garbage tolerance: unknown keys and broken lines are
      *       skipped, the good keys around them still land. ---- */
@@ -152,13 +186,18 @@ int main(void)
         check(ok, "port validation", detail);
     }
 
-    /* ---- 4b. gamemode validation (M6): two words, case-insensitive;
-     *       garbage keeps the previous value (the usual tolerance). ---- */
+    /* ---- 4b. gamemode validation (M6): the four vanilla gamemodes,
+     *       case-insensitive; garbage keeps the previous value (the usual
+     *       tolerance). ---- */
     static const struct { const char *val; int want; } gms[] = {
-        { "survival",  0 },
-        { "SURVIVAL",  0 },
-        { "creative",  1 },
-        { "Creative",  1 },
+        { "survival",   0 },
+        { "SURVIVAL",   0 },
+        { "creative",   1 },
+        { "Creative",   1 },
+        { "adventure",  2 },
+        { "Adventure",  2 },
+        { "spectator",  3 },
+        { "SPECTATOR",  3 },
         { "banana",    -1 },   /* -1 marks "must keep the default" */
         { "",          -1 },
         { "0",         -1 },
@@ -174,6 +213,88 @@ int main(void)
         snprintf(detail, sizeof detail, "input '%s' -> %d", gms[i].val,
                  cfg.gamemode);
         check(cfg.gamemode == want, "gamemode validation", detail);
+    }
+
+    /* ---- 4c. compression_threshold validation (M11): ANY integer is
+     *       legal — < 0 disables compression, >= 0 enables it (vanilla
+     *       semantics). Unlike max_players/port there is no range gate,
+     *       and -1 is a legitimate value, so "keep the default" gets an
+     *       explicit flag instead of a sentinel. ---- */
+    static const struct { const char *val; int want; bool keep; } comps[] = {
+        { "-1",          -1,           false },
+        { "0",           0,            false },
+        { "64",          64,           false },
+        { "256",         256,          false },
+        { "2147483647",  2147483647,   false }, /* INT_MAX */
+        { "-2147483648", -2147483648,  false }, /* INT_MIN */
+        { "abc",         -1,           true },
+        { "",            -1,           true },
+        { "7.5",         -1,           true },
+        { "2147483648",  -1,           true },  /* past INT_MAX: ERANGE */
+        { "-99999999999999999999", -1, true },  /* past INT_MIN: ERANGE */
+    };
+    for (size_t i = 0; i < sizeof comps / sizeof comps[0]; i++) {
+        char line[64];
+        snprintf(line, sizeof line, "compression_threshold = %s\n", comps[i].val);
+        config_init(&cfg);
+        write_file(line);
+        config_load_file(&cfg, TMP_PATH);
+        int want = comps[i].keep ? -1 : comps[i].want;
+        char detail[64];
+        snprintf(detail, sizeof detail, "input '%s' -> %d", comps[i].val,
+                 cfg.compression_threshold);
+        check(cfg.compression_threshold == want,
+              "compression_threshold validation", detail);
+    }
+
+    /* ---- 4d. world_type / world_seed validation (Track A): two words
+      *       (case-insensitive) for the type; ANY int64 for the seed
+      *       (vanilla seeds are arbitrary 64-bit values, so there is no
+      *       range gate — only garbage and ERANGE keep the default). ---- */
+    static const struct { const char *val; bool want; bool keep; } wts[] = {
+        { "flat",   false, false },
+        { "FLAT",   false, false },
+        { "seeded", true,  false },
+        { "Seeded", true,  false },
+        { "banana", false, true },   /* keep = flat default */
+        { "",       false, true },
+        { "0",      false, true },
+    };
+    for (size_t i = 0; i < sizeof wts / sizeof wts[0]; i++) {
+        char line[64];
+        snprintf(line, sizeof line, "world_type = %s\n", wts[i].val);
+        config_init(&cfg);
+        write_file(line);
+        config_load_file(&cfg, TMP_PATH);
+        bool want = wts[i].keep ? false : wts[i].want;
+        char detail[48];
+        snprintf(detail, sizeof detail, "input '%s' -> %s", wts[i].val,
+                 cfg.world_seeded ? "seeded" : "flat");
+        check(cfg.world_seeded == want, "world_type validation", detail);
+    }
+    static const struct { const char *val; long long want; bool keep; } ws[] = {
+        { "0",                    0,           false },
+        { "42",                   42,          false },
+        { "-42",                  -42,         false },
+        { "9223372036854775807",  INT64_MAX,   false },
+        { "-9223372036854775808", INT64_MIN,   false },
+        { "abc",                  0,           true },
+        { "",                     0,           true },
+        { "7.5",                  0,           true },
+        { "9223372036854775808",  0,           true },  /* past INT64_MAX: ERANGE */
+        { "-99999999999999999999", 0,          true },  /* past INT64_MIN: ERANGE */
+    };
+    for (size_t i = 0; i < sizeof ws / sizeof ws[0]; i++) {
+        char line[64];
+        snprintf(line, sizeof line, "world_seed = %s\n", ws[i].val);
+        config_init(&cfg);
+        write_file(line);
+        config_load_file(&cfg, TMP_PATH);
+        long long want = ws[i].keep ? 0 : ws[i].want;
+        char detail[64];
+        snprintf(detail, sizeof detail, "input '%s' -> %lld", ws[i].val,
+                 (long long)cfg.world_seed);
+        check(cfg.world_seed == want, "world_seed validation", detail);
     }
 
     /* ---- 5. Duplicate keys: last one wins. ---- */

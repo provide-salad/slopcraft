@@ -136,3 +136,22 @@ void offline_uuid(const char *name, uint8_t out[16])
     out[6] = (uint8_t)((out[6] & 0x0F) | 0x30); /* version 3 (name-based MD5) */
     out[8] = (uint8_t)((out[8] & 0x3F) | 0x80); /* RFC 4122 variant */
 }
+
+void ghost_uuid(const char *name, uint8_t out[16])
+{
+    /*
+     * M42: md5(name + "*") — the ghost-identity recipe (md5.h). A demo
+     * ghost carries the recorded player's NAME but this DIFFERENT uuid,
+     * so ghost and original never collide on the client. Same name cap
+     * (16) + slack as offline_uuid; 80 bytes is plenty, stack-allocated.
+     */
+    char suffixed[80];
+    int n = snprintf(suffixed, sizeof suffixed, "%s*", name);
+    if (n < 0 || (size_t)n >= sizeof suffixed) {
+        memset(out, 0, 16); /* name was absurd; deterministic zero UUID */
+        return;
+    }
+    md5(suffixed, (size_t)n, out);
+    out[6] = (uint8_t)((out[6] & 0x0F) | 0x30); /* version 3 (name-based MD5) */
+    out[8] = (uint8_t)((out[8] & 0x3F) | 0x80); /* RFC 4122 variant */
+}

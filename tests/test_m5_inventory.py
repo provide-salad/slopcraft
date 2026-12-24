@@ -33,7 +33,9 @@ Scenarios:
 
   sync     — fresh login: after the five-packet join-sequence batch
              (0x0c 0x3a 0x3c 0x5e 0x34, in that order, nothing
-             between) comes 0x4d {0} then the byte-exact 0x12.
+             between) comes the feature_flags advertisement (0x6b,
+             M20 — unconditional, vanilla parity), then 0x4d {0} then
+             the byte-exact 0x12.
   place    — placement WITHOUT any 0x28: the default selection is
              hotbar slot 0 -> stone broadcast. Then 0x28 slot 2 ->
              dirt. Coordinates (12/13, ...) keep M4b's overlay
@@ -187,6 +189,13 @@ class Conn:
         self.seq += 1
         self.send(packet(0x31, body))
 
+    def player_action(self, status, x, y, z, face=1):
+        """c2s 0x1d {varint status, pos, u8 face, varint seq}."""
+        body = (varint(status) + blockpos(x, y, z) + bytes([face])
+                + varint(self.seq))
+        self.seq += 1
+        self.send(packet(0x1d, body))
+
     def set_carried(self, slot):
         """c2s 0x28 {i16 slot}."""
         self.send(packet(0x28, struct.pack(">h", slot)))
@@ -204,14 +213,16 @@ def login_to_play(c, name):
     """handshake + login_start + teleport_confirm through Join Game."""
     handshake_login(c, name)
     pids = []
-    for _ in (0x03, 0x02, 0x28):
+    for _ in (0x02, 0x28):
         pid, body = c.read_packet(timeout=10)
         pids.append(pid)
         if pid == 0x28:
             check(struct.unpack_from(">i", body, 0)[0] > 0,
                   "Join Game carries a positive entity id")
-    check(pids == [0x03, 0x02, 0x28],
-          "login -> Set Compression -> Login Success -> Join Game", str(pids))
+    # Set Compression omitted at threshold -1 — vanilla parity.
+    check(pids == [0x02, 0x28],
+          "login -> Login Success -> Join Game (no Set Compression at -1)",
+          str(pids))
     c.send(packet(0x00, varint(1)))  # teleport_confirm
 
 
@@ -310,8 +321,11 @@ def sc_sync():
             if pid == 0x12:
                 setinv = body
                 break
-        check(pids == JOIN_BATCH + [0x50, 0x4D, 0x12],
-              "join batch then 0x50 then SetCarriedItem then SetContent, nothing between",
+        # M20: feature_flags (0x6b) rides right behind the strict batch
+        # (unconditional, vanilla parity) — it is the first packet after
+        # the batch, before 0x50. Nothing else may interleave.
+        check(pids == JOIN_BATCH + [0x6B, 0x50, 0x4D, 0x12],
+              "join batch then 0x6b then 0x50 then SetCarriedItem then SetContent, nothing between",
               ["0x%02x" % p for p in pids])
         # 0x50 = {long BE packed block pos (x<<38 | z<<12 | (y & 0xfff)),
         # float BE angle} — shape captured from vanilla 1.20.1 (pinned via
@@ -332,7 +346,8 @@ def sc_sync():
         check(setinv == EXPECTED_SET_CONTENT,
               "ContainerSetContent byte-exact (46 slots, hotbar 36..40)",
               "%d bytes: %s" % (len(setinv), setinv.hex()))
-        print("[PASS] sync: batch -> 0x50{spawn} -> 0x4d{0} -> byte-exact 0x12 "
+        print("[PASS] sync: batch -> 0x6b{feature_flags} -> 0x50{spawn} -> "
+              "0x4d{0} -> byte-exact 0x12 "
               "(%d bytes, hotbar stone/cobble/dirt/planks/glass x64 at "
               "wire 36..40)" % len(setinv))
     finally:
@@ -355,6 +370,16 @@ def sc_place():
         a.use_item_on(13, 64, 8, face=1, click=(0.5, 1.0, 0.5))
         wait_bu(a, (13, 65, 8), DIRT, what="slot-2 place (actor)")
         wait_bu(b, (13, 65, 8), DIRT, what="slot-2 place (peer)")
+
+        # Cleanup: break the two placed blocks so the world stays flat for
+        # suites that run after this one — m3_chunks expects the pristine
+        # 6345-byte flat blob, and a leftover stone/dirt in the spawn chunk
+        # would change it. Creative breaks instantly on START (status 0)
+        # and broadcasts AIR (block state 0).
+        for bx, by, bz in ((12, 65, 8), (13, 65, 8)):
+            a.player_action(0, bx, by, bz)
+            wait_bu(a, (bx, by, bz), 0, what="cleanup break -> air")
+
         print("[PASS] place: no-0x28 default = stone (slot 0); 0x28 slot 2 "
               "= dirt; both broadcast to actor AND peer")
     finally:

@@ -7,7 +7,7 @@
 
 # slopcraft
 
-Slopcraft is a vibe-coded Minecraft server in C. I haven't the slightest idea how it works.
+Slopcraft is a vibe-coded Minecraft server in C. I haven't the slightest idea how it works, so use with caution.
 
 The project is a test of `Qwen4-35B-A3B` to see how well it does software engineering on its own, without me.
 
@@ -16,223 +16,187 @@ Anyway, here's what the machine says about this project:
 ---
 
 A Minecraft **Java 1.20.1** (protocol 763) server written from scratch in C.
-No framework, no runtime dependencies beyond libc — one single-threaded
-epoll loop, a hand-rolled NBT encoder, and every packet built byte-by-byte
-to match what a real vanilla server puts on the wire.
+No framework, no runtime dependencies beyond libc + zlib — one single-threaded
+epoll loop, a hand-rolled NBT encoder, and every packet built byte-by-byte to
+match what a real vanilla server puts on the wire.
 
-**Status: unfinished, early-milestone product.** You can connect with a
-real 1.20.1 client, walk around a flat world, place and break blocks,
-chat, and see other players move — all of it wire-verified against a
-real vanilla server. Persistence, compression, and everything but
-offline-mode auth don't exist yet. See [Roadmap](#roadmap) and
-[PLAN.md](PLAN.md).
+**Status: unfinished, early-milestone product.** You can connect with a real
+1.20.1 client, walk around a flat or seeded world, place and break blocks,
+chat, see other players move and swing, watch mobs with AI, take fall damage,
+die and respawn, drop and pick up items, and record/replay movement demos —
+all wire-verified against a real vanilla server. Compression (off by default),
+optional login encryption, world/player persistence, and a two-engine scripting
+language all exist. A crafting-table UI exists (3×3 grid, shaped + shapeless recipes read from the item registry); the reported underwater
+physics/overlay bug was investigated and found client-side (the server's water
+data is correct). See [Roadmap](#roadmap) and [PLAN.md](PLAN.md).
 
 ```
 what works today:        server list ping → login → Join Game →
-                         flat world renders → chunk streaming while
-                         you move → block place/break (real clients
-                         too — the join inventory fills the hotbar) →
-                         chat → players see each other move and swing →
-                         keep-alives, no kicks
-what doesn't exist yet:  persistence, compression, mobs/entities,
-                         crafting, anything but offline-mode auth
+                         flat or seeded world renders → chunk
+                         streaming → block place/break → chat →
+                         players see each other move and swing →
+                         mobs with AI → survival (health/damage/
+                         death/respawn) → item drops + loot →
+                         demo record/replay → keep-alives, no kicks →
+                         edits + player state survive restarts (opt-in)
+what doesn't exist yet:  player user lists
 ```
 
 ## What it does
 
-- **Server list ping** — MOTD, player count, favicon, latency, done the
-  way the real client does it (verified against an actual 1.20.1 client).
-- **Offline-mode login** — no Microsoft auth, no encryption, no OpenSSL.
-  Players join by name. (Fine for a LAN toy; do not expose to the internet.)
-- **Full Join Game sequence** — Set Compression, Login Success, Join Game
-  with the real dimension codec (captured byte-for-byte from a vanilla
-  1.20.1 server and replayed through this server's own NBT encoder),
-  join-sequence batch, welcome message, keep-alive pump.
-- **Chunk streaming** — an initial chunk burst around spawn sized to the
-  client's render distance (its Client Information packet; a 5×5 default
-  until the client says otherwise, capped at the view distance Join Game
-  advertises), then stream-on-move: when the player's chunk leaves the
-  streamed window the server re-centers and sends only the delta. The 0x24
-  chunk packet is **capture-verified byte-exact** against real vanilla
-  traffic — paletted containers, biome sections, heightmaps, and the light
-  masks/arrays, down to the ignorable zero tail (see
-  [protocol/1.20.1-chunk-data.md](protocol/1.20.1-chunk-data.md)).
-- **Flat world** — bedrock/stone/dirt/grass layers, plains biomes,
-  generated procedurally at send time; no persistence yet.
-- **Blocks** — break and place, broadcast to everyone in the world
-  (edits ride a sparse overlay applied before chunk serialization, so
-  re-sends stay byte-exact). Join inventory (SetCarriedItem +
-  ContainerSetContent) gives real clients a hotbar to place with;
-  since M6 the inventory is per-connection state — placement reads
-  the held stack (item-driven, consumed in survival), and `/give`
-  modifies it at runtime.
-- **Chat** — player chat rebroadcast as system chat, with vanilla's
-  exact two-stage length caps and JSON escaping.
-- **Commands** — `/list`, `/say`, `/help`, `/gamemode`, `/time`
-  (set/add/query), `/give` (target/item/count, vanilla's captured
-  shapes), with vanilla's captured reply components and all
-  four of brigadier's error-pair shapes. `/gamemode` switches the
-  world between survival and creative at runtime; `/time` moves the
-  day/night clock for everyone; `/give` fills the per-connection
-  inventory (merge-first, hotbar-then-main) with one SetSlot delta
-  per changed slot.
-- **Survival & creative** — a `gamemode` config key picks the join
-  mode; the abilities packet carries vanilla's exact captured bytes,
-  so creative flight works (double-tap jump) and survival gets the
-  health/hunger HUD. Survival digging is server-validated with
-  vanilla's hardness formula — blocks take their real break time
-  (stone 7.5 s by hand), creative stays instant. The world clock runs
-  at vanilla's 20 ticks/s and the sky cycles day and night.
-- **Presence & movement** — players see each other join, move (the
-  jar's delta-quantized MoveEntity packets), swing their arm, and
-  leave; joins/leaves broadcast vanilla-shaped translate notices
-  (hover cards, click-to-`/tell`), and each player's held item is
-  relayed as they switch hotbar slots.
-- **Scripting** — an embedded event-driven language (**slp**) for
-  server logic: `on join(p) { say("welcome, " + p.name) }`, chat bots,
-  command responders, block watchers, a once-per-second tick. The
-  interpreter is pure C11 (no deps, no libm) and talks to the server
-  only through a callback table; scripts get 18 builtins (say/msg/give/
-  teleport/setblock/kick/…), read-only player fields, and a persistent
-  global store with hard memory caps. A broken script is a loud startup
-  failure, a buggy handler is a logged skip — the server never goes
-  down because of one. Full reference:
-  [docs/SCRIPTING.md](docs/SCRIPTING.md), tour:
-  [scripts/example.slp](scripts/example.slp).
-- **Config file** — MOTD, max players (enforced at login), listen port,
-  gamemode, welcome and server-full messages, script path;
-  JSON-escaped on the way out.
+- **Server list ping & offline-mode login** — MOTD, player count, favicon,
+  latency, done the way the real client does it. Players join by name; an
+  optional `encryption` config key adds vanilla's login-encryption handshake
+  (pure-C crypto, no OpenSSL). Fine for a LAN toy; do not expose to the internet.
+- **Full Join Game sequence** — Login Success, Join Game with the real
+  dimension codec (captured byte-for-byte from a vanilla server and replayed
+  through this server's own NBT encoder), welcome message, keep-alive pump.
+- **Chunk streaming** — an initial burst around spawn sized to the client's
+  render distance, then stream-on-move: only the delta when the window
+  re-centers. The 0x24 chunk packet is **capture-verified byte-exact** —
+  paletted containers, biome sections, heightmaps, light masks/arrays
+  ([protocol/1.20.1-chunk-data.md](protocol/1.20.1-chunk-data.md)).
+- **Flat & seeded worlds** — flat (default) is bedrock/stone/dirt/grass;
+  `world_type = seeded` + `world_seed` generates hills, caves, ore veins, oak
+  trees, water and beaches, with per-column heightmaps and light bands.
+  Persistence (opt-in): `world_save` keeps block edits across restarts,
+  `player_save` keeps per-player position/gamemode/inventory.
+- **Blocks & inventory** — break/place broadcast to everyone in the world;
+  the join inventory gives real clients a hotbar; inventory is per-connection
+  state (item-driven placement, survival consumption), and `/give` adds stacks.
+- **Crafting** — right-click a crafting table for the 3×3 grid; shaped
+  (trimmed-bounding-box) and shapeless (multiset) recipes read from the item
+  registry, first registered match wins; leftovers return silently on close.
+- **Chat & commands** — chat rebroadcast with vanilla's exact length caps and
+  JSON escaping; `/list /say /help /gamemode /time /give` live in
+  `scripts/commands.slp` (load it with the `script` key; without a script the
+  commands answer as unknown).
+- **Survival & creative** — a `gamemode` key picks the join mode; the abilities
+  packet carries vanilla's exact bytes (creative flight, survival HUD).
+  Survival digging uses vanilla's hardness formula; health, hunger, fall
+  damage, death and respawn are implemented; the world clock cycles day/night.
+- **Mobs** — spawned mobs with wander and chase AI.
+- **Items & loot** — dropped items (drop with Q, pickup immunity window) and
+  loot-table drops from broken blocks.
+- **Presence & movement** — players see each other join, move (delta-quantized
+  MoveEntity), swing, switch held item, and leave.
+- **Demos** — `/record` captures real player movement and actions (chat, arm
+  swings, held-item switches); `/playdemo` replays it as ghost fake players;
+  `/stop`, `/deletedemo`, `/lsdemo` manage the registry.
+- **Scripting** — an embedded event-driven language (**slp**): events, 58
+  builtins, a persistent global store, and two engines (tree-walker
+  `libslp.so` + bytecode VM `libslpvm.so`). A broken script is a loud startup
+  failure. Full reference: [docs/SCRIPTING.md](docs/SCRIPTING.md).
+- **Config file** — MOTD, max players, port, gamemode, messages, script path +
+  engine, world_type/world_seed, persistence keys, compression, encryption;
+  every key optional, unknown keys warn and are skipped.
 
 ## Build & run
 
-Requirements: **Linux** (epoll), a C11 compiler (gcc/clang), GNU make.
-That's the whole list — the server links nothing but libc.
+Requirements: **Linux** (epoll), a C11 compiler, GNU make, zlib.
 
 ```sh
-make            # builds ./slopcraft
+make            # builds ./slopcraft, ./libslp.so and ./libslpvm.so
 ./slopcraft     # listens on 0.0.0.0:25565
 ```
 
-Then point a **Minecraft Java 1.20.1** client at it: Multiplayer → Add
-Server → `localhost:25565` (or your machine's address). Offline mode
-means there's no auth step — you're in.
-
-`make run` is the same thing. Config is auto-loaded from
-`slopcraft.conf` in the working directory, or pass `-c <file>`:
+Then point a **Minecraft Java 1.20.1** client at `localhost:25565` (Multiplayer
+→ Add Server). Offline mode means there's no auth step. Config auto-loads from
+`slopcraft.conf`, or pass `-c <file>`:
 
 ```ini
 motd = Slopcraft — a vibe-coded Minecraft server
 max_players = 20
 port = 25565
-welcome_message = Welcome to Slopcraft! An infinite flat world awaits.
-server_full_message = The server is full, come back later!
+gamemode = creative
 script = scripts/example.slp
+# world_type = seeded            # or flat (the default)
+# world_seed = 42
+# world_save = world-overlay.bin       # block edits survive restarts
+# player_save = player-records.bin     # player state survives restarts
+# compression_threshold = 64           # zlib packet compression (-1 = off)
+# encryption = off                    # vanilla login-encryption handshake
 ```
 
-Every key is optional; unknown keys warn and are skipped. A positional
-CLI port (`./slopcraft 25570`) overrides the `port` key. A `script` key
-that names an unloadable file is a fatal startup error (see
-[docs/SCRIPTING.md](docs/SCRIPTING.md)).
+A positional CLI port (`./slopcraft 25570`) overrides the `port` key. A `script`
+or `script_engine` that is missing or ABI-mismatched is a fatal startup error.
 
 ## Tests
 
-Unit tests need no server:
-
 ```sh
-make test       # MD5/UUID vectors, NBT encoder byte-exactness,
-                # config parser, chunk serializer spec checks,
-                # the slp scripting interpreter (mock-host suite)
+make test       # unit tests, no server: MD5/UUID, NBT byte-exactness, config,
+                # chunk serializer, wire codec, seeded worldgen, overlay +
+                # player-record stores, the slp interpreter on BOTH engines
+make wire       # batch-runs every self-spawning wire suite in parallel
 ```
 
-The wire suites simulate a vanilla client against a running server
-(Python 3, stdlib only):
+The wire suites simulate a vanilla client against a running server (Python 3,
+stdlib only). `make wire` runs them CONCURRENTLY (8 at a time, tunable via
+SLOPCRAFT_WIRE_PARALLEL) with a port-aware scheduler: most suites bind unique
+scratch ports, and the few that share one (m12/m21 both 25586, m22/m16 both
+25588, m11's 25590/25591/25592 overlapping m17b/m18) serialize against each
+other while everything else runs in parallel. `--serial` forces the
+historical one-at-a-time path. The manual-server suites (`tests/test_m1.py`
+through `test_m6_*`, `test_reference.py`) need conf juggling and ordering care,
+so they stay manual; the run order is in PLAN.md.
 
-```sh
-./slopcraft &
-python3 tests/test_m1.py           # handshake, status JSON, ping/pong
-python3 tests/test_faithful_ping.py # server-list ping, real-client style
-python3 tests/test_m2_login.py     # full login -> Join Game -> keep-alive
-python3 tests/test_m3_chunks.py    # chunk streaming, byte-exact re-parse
-python3 tests/test_m3_stress.py    # concurrent clients, teleport jumps
-python3 tests/test_m4_presence.py  # join/leave broadcasts, movement relay
-python3 tests/test_m4_blocks.py    # break/place wire semantics
-python3 tests/test_m4_chat.py      # chat echo, caps, JSON escaping
-python3 tests/test_m5_inventory.py # join inventory byte-exactness
-python3 tests/test_m5_swing.py     # arm-swing relay + rate window
-python3 tests/test_m6_survival.py  # gamemode config key (scratch server)
-python3 tests/test_m6_polish.py    # notices, held-item relay, world clock
-python3 tests/test_m6_commands.py  # /list /say /help /gamemode /time
-python3 tests/test_m6_give.py     # /give + per-conn inventory + consumption
-python3 tests/test_script.py      # slp scripting on the wire (spawns its own server)
-python3 tests/test_m3_soak.py      # optional 5-min random-walk soak
-```
+Three extra layers most hobby servers skip:
 
-(Restart the server between the block-placing suites and the chunk
-suite — the chunk byte-exactness checks assume pristine terrain.)
-
-Two extra layers most hobby servers skip:
-
-- **Independent parsers.** `tests/test_m3_chunks.py` re-parses every
-  streamed chunk with a decoder written from the protocol doc, not from
-  the C code. `tools/validate_prismarine.js` (needs node; `cd tools &&
-  npm install`) feeds a live chunk to **prismarine-chunk** — the reference
-  JS parser behind mineflayer — and checks it reads slopcraft's world
-  back correctly: blocks, biome, sky light.
-- **Ground truth.** The chunk format was pinned by capturing full packets
-  from real vanilla 1.20.1 servers (`tools/capture_chunks.py`) and
-  cross-checking the light model against a second vanilla superflat
-  server. `tests/test_reference.py` runs protocol-universal conformance
-  checks against both a reference vanilla server and slopcraft.
+- **Independent parsers.** Streamed chunks are re-parsed with a decoder written
+  from the protocol doc, not the C code; `tools/validate_prismarine.js` hands
+  join-burst chunks to prismarine-chunk (the reference JS parser behind
+  mineflayer).
+- **Ground truth.** The chunk format was pinned by capturing full packets from
+  real vanilla 1.20.1 servers; `tests/test_reference.py` runs conformance
+  checks against a reference vanilla server and slopcraft.
+- **Sanitizers.** `make asan` / `make asan-test` build with AddressSanitizer +
+  UBSan and drive scripted sessions — a regression net for the leak/UB classes
+  a byte-identical wire suite cannot see.
 
 ## How it works
 
 One thread, one `epoll_wait` loop. Each connection is a state machine
-(`HANDSHAKE → LOGIN → PLAY`) with its own read buffer (TCP is a stream;
-packets split and coalesce) and an outgoing queue flushed on `EPOLLOUT`.
-No server-side physics: the client's position packets are trusted and
-drive chunk streaming.
+(`HANDSHAKE → LOGIN → PLAY`) with its own read buffer and outgoing queue. No
+server-side physics: the client's position packets are trusted and drive chunk
+streaming.
 
 The interesting part is the wire format. 1.20.1's chunk packet is a
-paletted-container blob with bit-packed block/biome data, NBT heightmaps,
-and a light section whose mask bits have a deliberately confusing
-convention (bit 0 is a *virtual* section below the world). Everything
-here is capture-verified — two protocol docs in `protocol/` pin the
-byte layout with the evidence, and the tests hold the implementation to
-it. `PLAN.md` records the gotchas the hard way (each one found via a
-real client or a real capture).
+paletted-container blob with bit-packed data, NBT heightmaps, and a light
+section whose mask bits have a deliberately confusing convention. Everything
+here is capture-verified — six packet-family docs in `protocol/` pin the byte
+layout, and the tests hold the implementation to it. PLAN.md records the
+gotchas the hard way.
 
 ## Layout
 
 ```
-src/            the server (~9k lines of C: net, protocol, login, chunks,
-                NBT encoder, config, flat world, the slp script interpreter)
-protocol/       capture-verified wire-format docs (chunk data, ping/status)
+src/            the server (~18k lines of C: net, protocol, login, chunks,
+                NBT encoder, config, flat + seeded world generators, the edit
+                overlay + record stores, the slp interpreter + bytecode VM)
+protocol/       capture-verified wire-format docs (six packet families + index)
 protocol-763.json   full protocol-763 schema dump (reference data)
 tests/          C unit tests + Python wire suites + soak + script fixtures
-tools/          capture tools, NBT converters, prismarine validator,
-                reference-server launcher
+tools/          capture tools, NBT converters, prismarine validator, launcher
 scripts/        example slp scripts
-docs/           the slp language reference (SCRIPTING.md)
+docs/           SCRIPTING.md + ROADMAP.md
+QUESTIONS.md    the dated decisions/notes log the plan and code cite
 PLAN.md         roadmap, architecture notes, hard-won gotchas
 ```
 
 ## Roadmap
 
-| Milestone | What | Status |
-|---|---|---|
-| M1 | Handshake & server-list ping | ✅ done, real-client verified |
-| M2 | Login: Join Game, keep-alive, no kicks | ✅ done, real-client verified |
-| M3 | World visible: chunk streaming, byte-exact 0x24 | ✅ done, capture-verified |
-| M4 | Interaction: block place/break, chat, movement sync | ✅ done, wire-verified |
-| M5 | Polish: join inventory, port config, arm-swing relay | ✅ done (cracks/chat-sessions deferred) |
-| M6 | Survival: gamemode config, commands, world clock, vanilla abilities, /give + inventory | ✅ done (0x35 chat deferred) |
-| M7 | Scripting: the slp language — events, builtins, persistent globals, safety nets | ✅ done (no hot reload, no user lists) |
+M1–M43 shipped: handshake → login → chunk streaming → interaction → survival →
+commands-as-scripts → plugin ABI → compression → hot reload → bytecode VM →
+persistent store → entities → seeded world (Track A) → persistence (Tracks D/D2)
+→ mobs → health/hunger/fall/death → loot → fake players → demo recording →
+encryption → XP orbs → chase → demo commands. The full milestone log is in
+[PLAN.md](PLAN.md); what's beyond is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## License
 
-**GPL-3.0-or-later** — see [LICENSE](LICENSE). Every source file carries
-its SPDX identifier.
+**GPL-3.0-or-later** — see [LICENSE](LICENSE). Every source file carries its
+SPDX identifier.
 
 (The chunk-validation tooling pulls MIT-licensed `prismarine-chunk` /
-`minecraft-data` from npm at test time; nothing third-party is vendored
-in this repo.)
+`minecraft-data` from npm at test time; nothing third-party is vendored in this
+repo.)

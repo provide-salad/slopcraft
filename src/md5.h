@@ -26,4 +26,15 @@ void md5(const void *data, size_t len, uint8_t out[16]);
  */
 void offline_uuid(const char *name, uint8_t out[16]);
 
+/*
+ * M42: the GHOST UUID — the same name-based recipe as offline_uuid, but
+ * over `name + "*"` instead of "OfflinePlayer:" + name. A demo-replay
+ * ghost carries the RECORDED player's name but a DIFFERENT UUID, so the
+ * ghost and the original never share a uuid: two entities with one uuid
+ * collapse on the client (one goes invisible), which is exactly what the
+ * ghost UUID avoids. Same version-3 / variant-IETF patch as offline_uuid.
+ * `name` is case-sensitive, exactly like offline_uuid.
+ */
+void ghost_uuid(const char *name, uint8_t out[16]);
+
 #endif /* SLOPCRAFT_MD5_H */

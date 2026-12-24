@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """M6 give suite: /give + the per-connection inventory on the wire.
+Since M10 the commands live in scripts/commands.slp — this suite
+REQUIRES a server with the script loaded (`make run-scripted`); a
+scriptless server fails the preflight loudly.
 
 Runs against the dev server (TARGET_PORT, default 25565). Every shape
 below was captured from vanilla 1.20.1 on 25599 (cap_give5/6/7/8) —
@@ -67,6 +70,39 @@ def cmd(c, s):
     body += struct.pack(">q", 0) + struct.pack(">q", 0)
     body += tb.varint(0) + b"\x00" * 4
     c.send(tb.packet(0x04, body))
+
+
+def preflight():
+    """M10: the six commands live in scripts/commands.slp — this suite
+    REQUIRES a server with the script loaded (`make run-scripted`). A
+    scriptless server answers /list with the unknown-command pair;
+    say so loudly here instead of failing shape checks by the dozen."""
+    c = tb.Conn()
+    try:
+        tb.login_to_play(c, "Preflight")
+        cmd(c, "list")
+        blob = ""
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                pid, body = c.read_packet(timeout=1.0)
+            except (ConnectionError, TimeoutError):
+                break
+            if pid == 0x64:
+                blob += body.decode("utf-8", "replace")
+                if ("commands.list.players" in blob or
+                        "command.unknown.command" in blob):
+                    break
+        if "command.unknown.command" in blob:
+            raise Fail("server has NO SCRIPT loaded — the six commands "
+                       "live in scripts/commands.slp; restart it with "
+                       "'make run-scripted' (M10)")
+        if "commands.list.players" not in blob:
+            raise Fail("preflight: /list got no scripted reply — is "
+                       "scripts/commands.slp loaded at all?")
+        print("[PASS] preflight: the server runs scripts/commands.slp")
+    finally:
+        c.close()
 
 
 def read_vi(body, i):
@@ -467,7 +503,11 @@ def sc_errors():
 
 
 def sc_survival_consumption():
-    srv = m6s.ScratchServer("gamemode = survival\n", m6s.SCRATCH_PORT)
+    # M10: the commands live in the script — this scratch server needs
+    # it too, or /give answers with the unknown-command pair.
+    srv = m6s.ScratchServer("gamemode = survival\n"
+                            "script = scripts/commands.slp\n",
+                            m6s.SCRATCH_PORT)
     tb.PORT = srv.port
     a = tb.Conn()
     try:
@@ -511,6 +551,11 @@ def sc_survival_consumption():
 
 
 def main():
+    try:
+        preflight()
+    except (Fail, ConnectionError, TimeoutError) as e:
+        print("[FAIL] (preflight) %s" % e)
+        sys.exit(1)
     scenarios = [("success", sc_success), ("a_selector", sc_a_selector),
                  ("equipment", sc_equipment_resync), ("errors", sc_errors),
                  ("survival_consumption", sc_survival_consumption)]

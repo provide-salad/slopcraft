@@ -14,6 +14,9 @@
  *     welcome_message = Welcome to the server!
  *     server_full_message = The server is full!
  *     script = scripts/example.slp
+ *     script_engine = libslp.so
+ *     world_type = seeded
+ *     world_seed = 12345
  *
  * Every key is optional — anything missing keeps its built-in default (the
  * values packets.c hardcoded before config files existed). Unknown keys and
@@ -31,6 +34,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /* Default config path, relative to the working directory. */
 #define SLP_CONFIG_PATH_DEFAULT "slopcraft.conf"
@@ -43,6 +47,10 @@
 #define SLP_MOTD_MAX 512 /* motd */
 #define SLP_MSG_MAX 512  /* welcome_message, server_full_message */
 #define SLP_SCRIPT_PATH_MAX 512 /* script (the .slp file to run) */
+#define SLP_ENGINE_PATH_MAX 512 /* script_engine (the engine .so to dlopen) */
+#define SLP_STORE_PATH_MAX  512 /* store (M15 persistent-storage file) */
+#define SLP_WORLD_SAVE_PATH_MAX 512 /* world_save (Track D overlay file) */
+#define SLP_PLAYER_SAVE_PATH_MAX 512 /* player_save (Track D2 record file) */
 
 /* Scratch size that always fits an escaped config string or a full chat
  * component built from one: worst case is 6 bytes per input byte ("\u00XX")
@@ -56,15 +64,62 @@ typedef struct {
     int port;                              /* TCP listen port (CLI arg wins) */
     int gamemode;                          /* Join Game gameMode byte:
                                             * 0 = survival, 1 = creative */
+    int compression_threshold;             /* vanilla network-compression-threshold:
+                                            * < 0 = compression OFF (Set Compression
+                                            * goes out as -1 — the pre-M11 default);
+                                            * >= 0 = ON: every packet after Set
+                                            * Compression is framed per the 1.20.1
+                                            * wire rule — payload < threshold gets
+                                            * the dataLen-0 raw marker, payload >=
+                                            * threshold gets VarInt len + zlib
+                                            * (decompiled from the jar's compression
+                                            * encoder + capture-proven on 25599) */
     char welcome_message[SLP_MSG_MAX];     /* chat message on join; empty = off */
     char server_full_message[SLP_MSG_MAX]; /* kick text when the cap is hit */
     char script_path[SLP_SCRIPT_PATH_MAX]; /* .slp file to run; empty = off */
+    char script_engine[SLP_ENGINE_PATH_MAX]; /* engine .so for `script`;
+                                              * empty = "libslp.so" (M9:
+                                              * the interpreter is a dlopen
+                                              * plugin, not linked in) */
+    char store_path[SLP_STORE_PATH_MAX]; /* M15 persistent-storage file;
+                                          * empty = storage OFF; the
+                                          * save/load builtins raise loudly */
+    char world_save_path[SLP_WORLD_SAVE_PATH_MAX]; /* Track D: the world
+                                                    * overlay's save file;
+                                                    * empty = world edits
+                                                    * are in-memory only */
+    char player_save_path[SLP_PLAYER_SAVE_PATH_MAX]; /* Track D2: the
+                                                      * per-player record
+                                                      * file; empty = player
+                                                      * state is per-connection */
+    int64_t world_seed;                  /* Track A: the PRNG seed of the
+                                          * seeded generator (any int64;
+                                          * ignored while world_type = flat) */
+    bool    world_seeded;                /* Track A: false = the flat world
+                                          * (default — the byte-exact flat
+                                          * pins in test_chunk/test_m3_chunks
+                                          * require it); true = seeded gen */
+    bool    encryption;                  /* M38: OPTIONAL login encryption.
+                                           * false (default) = the plaintext
+                                           * wire the byte-exact pins assume;
+                                           * true = the server generates a
+                                           * 1024-bit RSA keypair at startup,
+                                           * sends an Encryption Request on
+                                           * login_start, and wraps every
+                                           * packet after Login Success in one
+                                           * continuous AES-128-CFB8 stream
+                                           * (key = IV = the 16-byte shared
+                                           * secret). Auth stays offline
+                                           * either way (no Mojang). */
 } slp_config;
 
-/* Accepted "gamemode" key values -> the Join Game wire byte. Anything
- * else warns and keeps the previous value (the usual config tolerance). */
+/* Accepted "gamemode" key values -> the Join Game wire byte. The four
+ * vanilla gamemodes (minecraft.wiki "Game mode"); anything else warns and
+ * keeps the previous value (the usual config tolerance). */
 #define SLP_GAMEMODE_SURVIVAL 0
 #define SLP_GAMEMODE_CREATIVE 1
+#define SLP_GAMEMODE_ADVENTURE 2
+#define SLP_GAMEMODE_SPECTATOR 3
 
 /* The one config the server runs on. main() calls config_init() on it
  * before anything reads it; the loader overwrites what the file sets. */

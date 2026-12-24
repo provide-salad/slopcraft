@@ -1,0 +1,659 @@
+# scripts/commands.slp — the M6 command table, ported to slp (M8).
+#
+# Enable it by adding this to slopcraft.conf:
+#
+#     script = scripts/commands.slp
+#
+# The server fires `on command(p, c)` BEFORE its built-in /command
+# dispatch; a handler returning the boolean true CLAIMS the command
+# and the built-in is skipped. This script claims exactly the eleven
+# commands it owns — /list /say /help /time /gamemode /give plus the
+# M42 demo lifecycle /record /stop /playdemo /deletedemo /lsdemo —
+# and returns false for everything else, so unknown commands (and
+# every future one) still fall through to C's run_command untouched.
+#
+# The same eleven names are also DECLARED (M18 declare_command,
+# below), so every join carries a declare_commands (play 0x10)
+# advertising them — the client's tab-completion discovers the
+# commands from the server's tree. Registration is metadata-only;
+# behavior stays in the handler below.
+#
+# The five demo commands are slopcraft's OWN (M42) — there is no
+# vanilla capture for them (vanilla has no /record), so their reply
+# shapes are DESIGNED, not captured: plain ASCII text components,
+# private to the asker. /record captures REAL player movement: while a
+# demo records, the server samples each joined player's tracked
+# position/rotation/ground state into the demo as a per-player path.
+# /playdemo spawns ghost fake players that re-walk those recorded paths
+# at the recorded cadence (tick-driven), each ghost carrying the
+# recorded player's NAME but a ghost UUID (md5 of name + "*") so ghost
+# and original never share a uuid. They are thin chat wrappers over the
+# demo builtins (demo_record_player / demo_stop / demo_play /
+# demo_delete) + the M42 demo_list registry accessor. The fake-op demo
+# machinery (M37, script-driven choreography) is pinned byte-exactly by
+# tests/test_m37_demo_recording.py; the command surface is pinned by
+# tests/test_m42_demo_cmds.py.
+#
+# Every wire shape below was captured 2026-12-16 against 25599
+# (1.20.1) and is pinned byte-exactly by tests/test_m6_commands.py
+# and tests/test_m6_give.py — the M6 suite IS the spec for this file.
+# The wire machinery (0x64 framing, 0x34/0x3a/0x1f gamemode bytes, the
+# give core, the 0x5e broadcast) stays in C behind the host table;
+# the script owns parsing, error shapes, and component building.
+#
+# Fail-open contract: a handler that ERRORS claims nothing, so a bug
+# here degrades to C's built-in (possible duplicated reply, never a
+# dead server). Every error shape this script renders is a RETURNED
+# true, never an error — bad input is data, not a crash.
+#
+# Language constraints that shape the code (see docs/SCRIPTING.md):
+#   - lists (split/items results, players) cannot be stored in
+#     globals — they ride as function parameters only;
+#   - strings stored into globals are copied into a never-freed pool,
+#     so no string ever lives in a global here — all intermediates
+#     are parameters or inline expressions (numeric globals are fine);
+#   - no tonumber-less digit math: tonumber() does the string->number
+#     work for /time values and /give counts, and the command-level
+#     bounds (the commands' +-2^32 tick window, /give's 1..6400) are
+#     checked here, where C checks them;
+#   - expressions never span newlines, so some component builds are
+#     long single lines.
+
+# ---- M18: command-tree registration ------------------------------------
+# Top-level declare_command calls run at load and register the server's
+# command tree; every joining player then gets the declare_commands
+# (0x10) advertising it — the M18 capture-pinned shape: a type-0 root
+# plus one type-1 literal per name (flags 0x05 = type-1 | has_command,
+# the literal being the terminal executable node). Descriptions are
+# server-side metadata only — the 763 wire carries no description
+# field. Order is alphabetical: tree order is registration order, and
+# the client's suggestion list reads best alphabetical. A duplicate or
+# empty name aborts the load loudly (a duplicate literal would crash
+# the client's brigadier tree).
+
+declare_command("deletedemo", "Delete a recorded demo")
+declare_command("gamemode", "Change the gamemode: survival, creative, adventure, spectator")
+declare_command("give", "Give items to players")
+declare_command("help", "Show the available commands")
+declare_command("list", "List the players online")
+declare_command("lsdemo", "List the recorded demos")
+declare_command("playdemo", "Play a recorded demo back to the world")
+declare_command("record", "Record a demo of real player movement")
+declare_command("say", "Send a message to everyone")
+declare_command("stop", "Stop the active demo recording")
+declare_command("time", "Set, add to, or query the world time")
+
+on command(p, c) {
+    return cmd_dispatch(p, c, split(c))
+}
+
+# ---- dispatch ---------------------------------------------------------
+# t = split(c): the command line tokenized, each token a [word, start
+# offset] pair. The command name is t[0][0] — same scan C does (up to
+# the first space), so case-sensitivity and the empty command (no
+# tokens at all -> fall through to C's "empty command — ignored")
+# match exactly.
+
+fn cmd_dispatch(p, c, t) {
+    if (len(t) == 0) { return false }
+    if (t[0][0] == "list") { return cmd_list(p, c) }
+    if (t[0][0] == "say") { return cmd_say(p, c, t) }
+    if (t[0][0] == "help") { return cmd_help(p, c) }
+    if (t[0][0] == "time") { return cmd_time(p, c, t) }
+    if (t[0][0] == "gamemode") { return cmd_gamemode(p, c, t) }
+    if (t[0][0] == "give") { return cmd_give(p, c, t) }
+    if (t[0][0] == "record") { return cmd_record(p, c, t) }
+    if (t[0][0] == "stop") { return cmd_stop(p, c, t) }
+    if (t[0][0] == "playdemo") { return cmd_playdemo(p, c, t) }
+    if (t[0][0] == "deletedemo") { return cmd_deletedemo(p, c, t) }
+    if (t[0][0] == "lsdemo") { return cmd_lsdemo(p, c, t) }
+    return false
+}
+
+# ---- /list -------------------------------------------------------------
+# One 0x64 to the asker: commands.list.players with the count and the
+# cap as JSON STRINGS, then the hoverable profile cards in JOIN order
+# (conns are prepended newest-first, so players[] runs backwards),
+# gray ", " separators between them. The name list caps at 1024 like
+# C's (the count stays truthful about what is LISTED).
+#
+# O(n^2) by construction: building the component by string concat
+# reallocates the whole string per player. At the default cap (20)
+# that is trivial; a 1000-player server paying it per /list would
+# churn ~100 MB of scratch (freed at dispatch end) — documented, not
+# fixed (the language has no list-append to build it linearly).
+
+fn cmd_list(p, c) {
+    msg_raw(p, list_build("{\"translate\":\"commands.list.players\",\"with\":[\"" + min(len(players), 1024) + "\",\"" + max_players() + "\",{\"extra\":[", 0, min(len(players), 1024)))
+    return true
+}
+
+# comp/i are PARAMETERS (locals) on purpose — a string global would
+# copy into the never-freed pool on every /list.
+
+fn list_build(comp, i, n) {
+    while (i < n) {
+        if (i > 0) { comp = comp + ",{\"color\":\"gray\",\"text\":\", \"}," }
+        comp = comp + card(players[n - 1 - i])
+        i = i + 1
+    }
+    return comp + "],\"text\":\"\"}]}"
+}
+
+# The hoverable profile card — byte-identical in /list and /give
+# (both captured shapes put the card-level "text" LAST):
+# insertion + click-to-/tell + show_entity hover with the dashed
+# offline UUID. The name is untrusted input: esc() it. (The UUID is
+# hex + dashes — nothing to escape, and C doesn't either.)
+
+fn card(pl) {
+    return "{\"insertion\":\"" + esc(pl.name) + "\",\"clickEvent\":{\"action\":\"suggest_command\",\"value\":\"/tell " + esc(pl.name) + " \"},\"hoverEvent\":{\"action\":\"show_entity\",\"contents\":{\"type\":\"minecraft:player\",\"id\":\"" + pl.uuid + "\",\"name\":{\"text\":\"" + esc(pl.name) + "\"}}},\"text\":\"" + esc(pl.name) + "\"}"
+}
+
+# ---- /say --------------------------------------------------------------
+# "[name] msg" to EVERYONE joined, the sender included (vanilla echoes
+# /say back) — say_raw's broadcast set matches C's loop exactly. The
+# message is everything after the first space run following "say"
+# (trailing spaces preserved, like C's rest). Bare /say is the
+# incomplete pair, not the unknown-command one (captured).
+
+fn cmd_say(p, c, t) {
+    if (len(t) < 2) { return err_incomplete(p, c, "say") }
+    say_raw("{\"text\":\"[" + esc(p.name) + "] " + esc(substr(c, t[1][1], len(c) - t[1][1])) + "\"}")
+    return true
+}
+
+# ---- /help -------------------------------------------------------------
+# slopcraft's own subset — ten plain {"text":"/cmd ..."} lines, no
+# footer (the capture: 1.20.1 /help is exactly the command lines).
+# /give stays OUT of the subset (a pre-M42 choice the M6 suite pins);
+# the five M42 demo commands are listed. Alphabetical, like the tree.
+
+fn cmd_help(p, c) {
+    msg_raw(p, "{\"text\":\"/deletedemo <name>\"}")
+    msg_raw(p, "{\"text\":\"/gamemode <mode>\"}")
+    msg_raw(p, "{\"text\":\"/help\"}")
+    msg_raw(p, "{\"text\":\"/list\"}")
+    msg_raw(p, "{\"text\":\"/lsdemo\"}")
+    msg_raw(p, "{\"text\":\"/playdemo <name>\"}")
+    msg_raw(p, "{\"text\":\"/record <name>\"}")
+    msg_raw(p, "{\"text\":\"/say <message>\"}")
+    msg_raw(p, "{\"text\":\"/stop\"}")
+    msg_raw(p, "{\"text\":\"/time <set|add|query>\"}")
+    return true
+}
+
+# ---- /time -------------------------------------------------------------
+# set <day|noon|night|midnight|N> / add N / query <daytime|day|
+# gametime>. Captured order for set/add: the asker's 0x64 reply
+# FIRST, then the immediate world-wide 0x5e (host_time_set broadcasts;
+# the reply must ride ahead of it). The reply carries the NEW absolute
+# tod as a JSON STRING.
+#
+# Bad values take parsing.float.expected with the bad TOKEN underlined
+# (C's old next_arg NUL-terminated a copy — the underline never runs
+# past the token, unlike /give's to-end slices). set refuses negatives
+# and anything outside the commands' +-4294967295 tick window; add is
+# signed (it may wrap the world backwards — the client floor-mods).
+
+fn cmd_time(p, c, t) {
+    if (len(t) < 2) { return err_incomplete(p, c, "time") }
+    if (t[1][0] == "set" || t[1][0] == "add") { return time_setadd(p, c, t) }
+    if (t[1][0] == "query") { return time_query(p, c, t) }
+    return err_bad_arg(p, c, "time ", t[1][0], "command.unknown.argument")
+}
+
+fn time_setadd(p, c, t) {
+    if (len(t) < 3) {
+        if (t[1][0] == "set") { return err_incomplete(p, c, "time set") }
+        return err_incomplete(p, c, "time add")
+    }
+    if (t[1][0] == "set") {
+        if (t[2][0] == "day") { return time_set_go(p, 1000) }
+        if (t[2][0] == "noon") { return time_set_go(p, 6000) }
+        if (t[2][0] == "night") { return time_set_go(p, 13000) }
+        if (t[2][0] == "midnight") { return time_set_go(p, 18000) }
+        v = tonumber(t[2][0])
+        if (v == nil || v < -4294967295 || v > 4294967295 || v < 0) {
+            return err_bad_arg(p, c, "time set ", t[2][0], "parsing.float.expected")
+        }
+        return time_set_go(p, v)
+    }
+    v = tonumber(t[2][0])
+    if (v == nil || v < -4294967295 || v > 4294967295) {
+        return err_bad_arg(p, c, "time add ", t[2][0], "parsing.float.expected")
+    }
+    return time_set_go(p, time_daytime() + v)
+}
+
+# The reply rides ahead of the set, so the captured 0x64-then-0x5e
+# order holds (host_time_set broadcasts the 0x5e itself).
+
+fn time_set_go(p, tod) {
+    msg_raw(p, "{\"translate\":\"commands.time.set\",\"with\":[\"" + tod + "\"]}")
+    set_time(tod)
+    return true
+}
+
+fn time_query(p, c, t) {
+    if (len(t) < 3) { return err_incomplete(p, c, "time query") }
+    if (t[2][0] == "daytime") { return time_query_go(p, time_daytime()) }
+    if (t[2][0] == "day") { return time_query_go(p, time_day()) }
+    if (t[2][0] == "gametime") { return time_query_go(p, time_gametime()) }
+    return err_bad_arg(p, c, "time query ", t[2][0], "command.unknown.argument")
+}
+
+fn time_query_go(p, v) {
+    msg_raw(p, "{\"translate\":\"commands.time.query\",\"with\":[\"" + v + "\"]}")
+    return true
+}
+
+# ---- /gamemode ---------------------------------------------------------
+# The [<target>] selector is ignored (the mode always changes for the
+# actor — v1 cut, documented). Numeric ids are single chars 0-3. The
+# wire half (the captured vanilla sequence: 0x34 + world-wide 0x3a +
+# 0x1f game_state_change + a SECOND 0x34) is apply_gamemode; the
+# success chat stays here, AFTER the wire (captured order). A no-op
+# (mode unchanged) is SILENT — vanilla sends nothing, so gamemode_go
+# guards it (captured 2026-12-21).
+
+fn cmd_gamemode(p, c, t) {
+    if (len(t) < 2) { return err_incomplete(p, c, "gamemode") }
+    if (t[1][0] == "survival" || t[1][0] == "0") { return gamemode_go(p, 0, "survival") }
+    if (t[1][0] == "creative" || t[1][0] == "1") { return gamemode_go(p, 1, "creative") }
+    if (t[1][0] == "adventure" || t[1][0] == "2") { return gamemode_go(p, 2, "adventure") }
+    if (t[1][0] == "spectator" || t[1][0] == "3") { return gamemode_go(p, 3, "spectator") }
+    return err_gamemode_invalid(p, t[1][0])
+}
+
+fn gamemode_go(p, gm, name) {
+    if (p.gamemode == gm) { return true }
+    apply_gamemode(p, gm)
+    msg_raw(p, "{\"translate\":\"commands.gamemode.success.self\",\"with\":[{\"translate\":\"gameMode." + name + "\"}]}")
+    return true
+}
+
+# ---- /give -------------------------------------------------------------
+# /give <target> <item> [count] — the survival workbench. The parse
+# order is the captured one, and it matters: selector errors and the
+# >16-char name check fire at PARSE stage, item/count errors next,
+# and a name-shaped target resolves at EXECUTION — after every parse
+# error (captured: "give Nobody stone abc" gives the count error, not
+# notfound; "give Nobody" with no item gives the incomplete pair).
+#
+# mode: 0 = @s/@p (the actor), 1 = @a (everyone joined), 2 = a
+# name-shaped target. @e is the whole-input entities pair; @? is the
+# selector.unknown pair with the prefix ending AFTER the '@'.
+#
+# Error underlines: every /give bad-argument slice runs to the END of
+# the input (C passes `typed + off` — the rest of the command, spaces
+# and all), unlike /time's token-only underlines.
+
+fn cmd_give(p, c, t) {
+    if (len(t) < 2) { return err_incomplete(p, c, "give") }
+    if (substr(t[1][0], 0, 1) == "@") {
+        if (substr(t[1][0], 1, 1) == "s" || substr(t[1][0], 1, 1) == "p") {
+            return give_rest(p, c, t, 0)
+        }
+        if (substr(t[1][0], 1, 1) == "a") {
+            return give_rest(p, c, t, 1)
+        }
+        if (substr(t[1][0], 1, 1) == "e") {
+            return err_pair_whole(p, c, "argument.player.entities")
+        }
+        return err_selector_unknown(p, c, t)
+    }
+    if (len(t[1][0]) > 16) {
+        # too long to be a name: a PARSE-stage failure — it fires even
+        # with no item at all (captured), so the check lives here.
+        return err_bad_arg(p, c, substr(c, 0, t[1][1]), substr(c, t[1][1], len(c) - t[1][1]), "argument.entity.invalid")
+    }
+    return give_rest(p, c, t, 2)
+}
+
+# The unknown-selector pair. C renders a bare "@" with the fallback
+# '@' (with: ["@@"]) — reproduced. The selector char is esc()'d here
+# (C injects it raw — a quote char would make C's component invalid
+# JSON and kick the client; esc is identity on every normal char, so
+# the captured shapes are byte-identical and the pathological ones
+# can't hurt anyone).
+
+fn err_selector_unknown(p, c, t) {
+    if (substr(t[1][0], 1, 1) == "") {
+        msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"translate\":\"argument.entity.selector.unknown\",\"with\":[\"@@\"]}],\"text\":\"\"}")
+    } else {
+        msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"translate\":\"argument.entity.selector.unknown\",\"with\":[\"@" + esc(substr(t[1][0], 1, 1)) + "\"]}],\"text\":\"\"}")
+    }
+    err_bad_pair_second(p, c, substr(c, 0, t[1][1] + 1), substr(c, t[1][1] + 1, len(c) - t[1][1] - 1))
+    return true
+}
+
+# ---- give, stage 2: the item -------------------------------------------
+# [namespace:]name — the namespace must be absent or exactly
+# "minecraft" (":stone" parses too: an empty namespace counts as
+# none). Unknown names render argument.item.id.invalid with
+# ["<ns>:<longest valid prefix>"] — the prefix stops at the first
+# char outside [a-z0-9_.-/] (an uppercase char renders the rest
+# EMPTY, captured).
+
+fn give_rest(p, c, t, mode) {
+    if (len(t) < 3) {
+        # known target, missing item — the incomplete pair with the
+        # prefix up to the target token's END (no trailing space)
+        return err_incomplete(p, c, substr(c, 0, t[1][1] + len(t[1][0])))
+    }
+    ci = give_colon(t[2][0], 0)
+    if (ci < 0) {
+        if (contains(items(), t[2][0])) { return give_count(p, c, t, mode, t[2][0]) }
+        return give_item_invalid(p, c, t, t[2][0], -1)
+    }
+    # an EMPTY namespace (":stone") counts as none (captured) — only a
+    # non-empty one that isn't exactly "minecraft" rejects
+    if (ci > 0 && substr(t[2][0], 0, ci) != "minecraft") {
+        return give_item_invalid(p, c, t, t[2][0], ci)
+    }
+    return give_mp(p, c, t, mode, t[2][0], ci)
+}
+
+# minecraft:<path> — the path half is resolved without binding it to
+# a variable (a string global would pool-copy); the expression rides
+# straight into contains().
+
+fn give_mp(p, c, t, mode, itok, ci) {
+    if (contains(items(), substr(itok, ci + 1, len(itok) - ci - 1))) {
+        return give_count(p, c, t, mode, substr(itok, ci + 1, len(itok) - ci - 1))
+    }
+    return give_item_invalid(p, c, t, itok, ci)
+}
+
+fn give_item_invalid(p, c, t, itok, ci) {
+    if (ci < 0) {
+        msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"translate\":\"argument.item.id.invalid\",\"with\":[\"minecraft:" + give_valid_prefix(itok) + "\"]}],\"text\":\"\"}")
+    } else {
+        if (ci == 0) {
+            # empty namespace — C renders "minecraft:" + the valid
+            # prefix of the path AFTER the colon (":foo:bar" ->
+            # "minecraft:foo", captured)
+            msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"translate\":\"argument.item.id.invalid\",\"with\":[\"minecraft:" + give_valid_prefix(substr(itok, 1, len(itok) - 1)) + "\"]}],\"text\":\"\"}")
+        } else {
+            msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"translate\":\"argument.item.id.invalid\",\"with\":[\"" + substr(itok, 0, ci) + ":" + give_valid_prefix(substr(itok, ci + 1, len(itok) - ci - 1)) + "\"]}],\"text\":\"\"}")
+        }
+    }
+    err_bad_pair_second(p, c, substr(c, 0, t[2][1]), substr(c, t[2][1], len(c) - t[2][1]))
+    return true
+}
+
+# The first colon's position, or -1. (No indexOf in the language.)
+
+fn give_colon(s, i) {
+    while (i < len(s)) {
+        if (substr(s, i, 1) == ":") { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+# The longest valid prefix of a registry path: [a-z0-9_.-/] only,
+# stopping at the first char outside the set. acc/i are parameters
+# (locals) — see the pool note above.
+
+fn give_valid_prefix(path) {
+    return give_vp_loop(path, 0, "")
+}
+
+fn give_vp_loop(path, i, acc) {
+    while (i < len(path)) {
+        if (!contains("abcdefghijklmnopqrstuvwxyz0123456789_.-/", substr(path, i, 1))) {
+            return acc
+        }
+        acc = acc + substr(path, i, 1)
+        i = i + 1
+    }
+    return acc
+}
+
+# ---- give, stage 3: the count ------------------------------------------
+# Optional, default 1. Three captured failure shapes: not numeric at
+# all -> parsing.int.expected (no with-args); numeric-looking but not
+# a whole token in the commands' +-4294967295 window ("1.5",
+# overflow) -> parsing.int.invalid with [tok]; < 1 ->
+# argument.integer.low with ["1", tok]. > 6400 is vanilla's ceiling:
+# the SINGLE commands.give.failed.toomanyitems with ["6400", item
+# component] — no pair. Anything after the count -> unknown.argument.
+# The bad-token slices run to the END of the input (see the header).
+
+fn give_count(p, c, t, mode, path) {
+    if (len(t) < 4) { return give_exec(p, c, t, mode, path, 1) }
+    if (!contains("0123456789+-", substr(t[3][0], 0, 1))) {
+        msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"translate\":\"parsing.int.expected\"}],\"text\":\"\"}")
+        err_bad_pair_second(p, c, substr(c, 0, t[3][1]), substr(c, t[3][1], len(c) - t[3][1]))
+        return true
+    }
+    v = tonumber(t[3][0])
+    if (v == nil || v < -4294967295 || v > 4294967295) {
+        # C injects the raw token here; esc is identity on every
+        # normal char and keeps a quote char from making the
+        # component invalid JSON (the client would be kicked).
+        msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"translate\":\"parsing.int.invalid\",\"with\":[\"" + esc(t[3][0]) + "\"]}],\"text\":\"\"}")
+        err_bad_pair_second(p, c, substr(c, 0, t[3][1]), substr(c, t[3][1], len(c) - t[3][1]))
+        return true
+    }
+    if (v < 1) {
+        msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"translate\":\"argument.integer.low\",\"with\":[\"1\",\"" + esc(t[3][0]) + "\"]}],\"text\":\"\"}")
+        err_bad_pair_second(p, c, substr(c, 0, t[3][1]), substr(c, t[3][1], len(c) - t[3][1]))
+        return true
+    }
+    if (v > 6400) {
+        msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"translate\":\"commands.give.failed.toomanyitems\",\"with\":[\"6400\"," + item_comp(path, v) + "]}],\"text\":\"\"}")
+        return true
+    }
+    if (len(t) >= 5) {
+        return err_bad_arg(p, c, substr(c, 0, t[4][1]), substr(c, t[4][1], len(c) - t[4][1]), "command.unknown.argument")
+    }
+    return give_exec(p, c, t, mode, path, v)
+}
+
+# ---- give, stages 4-6: resolve, give, succeed ---------------------------
+
+fn give_exec(p, c, t, mode, path, count) {
+    if (mode == 2) {
+        # a name-shaped target resolves HERE (execution stage — after
+        # every parse error): exact case-sensitive match against the
+        # actor, else the single notfound message (no pair — captured)
+        if (t[1][0] != p.name) {
+            msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"translate\":\"argument.entity.notfound.player\"}],\"text\":\"\"}")
+            return true
+        }
+    }
+    if (mode == 1) {
+        i = 0
+        while (i < len(players)) {
+            give_item(players[i], path, count)
+            i = i + 1
+        }
+        # multiple targets: the third element is the target COUNT as a
+        # string — and the key stays "single" (vanilla 1.20.1 quirk,
+        # captured: two players -> with [..., "2"])
+        msg_raw(p, "{\"translate\":\"commands.give.success.single\",\"with\":[\"" + count + "\"," + item_comp(path, count) + ",\"" + len(players) + "\"]}")
+        log("gave " + count + " " + path + " to " + len(players) + " target(s)")
+    } else {
+        give_item(p, path, count)
+        msg_raw(p, "{\"translate\":\"commands.give.success.single\",\"with\":[\"" + count + "\"," + item_comp(path, count) + "," + card(p) + "]}")
+        log("gave " + count + " " + path + " to 1 target(s)")
+    }
+    return true
+}
+
+# The success message's item component: show_item hover with the
+# namespaced NAME (not the numeric id) + the chat.square_brackets
+# block-name chip. The count key is OMITTED for 1 (captured). The
+# path is a registry name — nothing to escape (C doesn't either).
+
+fn item_comp(path, count) {
+    if (count > 1) {
+        return "{\"color\":\"white\",\"hoverEvent\":{\"action\":\"show_item\",\"contents\":{\"id\":\"minecraft:" + path + "\",\"count\":" + count + "}},\"translate\":\"chat.square_brackets\",\"with\":[{\"extra\":[{\"translate\":\"block.minecraft." + path + "\"}],\"text\":\"\"}]}"
+    }
+    return "{\"color\":\"white\",\"hoverEvent\":{\"action\":\"show_item\",\"contents\":{\"id\":\"minecraft:" + path + "\"}},\"translate\":\"chat.square_brackets\",\"with\":[{\"extra\":[{\"translate\":\"block.minecraft." + path + "\"}],\"text\":\"\"}]}"
+}
+
+# ---- M42: the demo lifecycle commands ----------------------------------
+# /record <name> /stop /playdemo <name> /deletedemo <name> /lsdemo —
+# thin chat wrappers over the demo builtins (demo_record_player /
+# demo_stop / demo_play / demo_delete) + the M42 demo_list registry
+# accessor. /record captures REAL player movement (the server samples
+# each joined player's tracked position/rotation while recording);
+# /playdemo spawns ghost fake players that re-walk the recorded paths
+# at the recorded cadence. These commands own parsing + replies only.
+# Their replies are slopcraft's OWN (no vanilla capture — vanilla has
+# no /record): plain ASCII text components private to the asker, every
+# chat-supplied name esc()'d into the component.
+#
+# Parse discipline matches the rest of the table: a missing argument
+# is the captured incomplete pair (err_incomplete), extra arguments
+# are the captured unknown.argument pair, and a builtin's plain false
+# is a red one-liner — bad state is DATA, a claimed command, never a
+# script error (the fail-open contract above).
+#
+# SCOPE NOTE: /record captures the movement of every joined player
+# while the demo records (position + rotation + ground state, sampled
+# per movement packet). /playdemo spawns one ghost fake player per
+# recorded player (same name, ghost UUID) and walks its path at the
+# recorded cadence; a ghost despawns when its path ends. A ghost may
+# coexist with the recorded player still online — the ghost UUID keeps
+# their uuids distinct. Chat/block actions are a later layer; movement
+# is the visible action a ghost can copy (v1 scope).
+
+fn cmd_record(p, c, t) {
+    if (len(t) < 2) { return err_incomplete(p, c, "record") }
+    if (len(t) > 2) { return err_bad_arg(p, c, "record ", t[2][0], "command.unknown.argument") }
+    if (demo_record_player(t[1][0])) {
+        msg_raw(p, "{\"text\":\"Recording demo '" + esc(t[1][0]) + "' - player movement is captured; /stop ends it\"}")
+        return true
+    }
+    msg_raw(p, "{\"color\":\"red\",\"text\":\"Could not record demo '" + esc(t[1][0]) + "' - a recording is already active, the name already exists, or it is empty/over 32 chars\"}")
+    return true
+}
+
+fn cmd_stop(p, c, t) {
+    if (len(t) > 1) { return err_bad_arg(p, c, "stop ", t[1][0], "command.unknown.argument") }
+    if (demo_stop()) {
+        msg_raw(p, "{\"text\":\"Recording stopped - the demo keeps its captured movement; /playdemo replays it as ghosts\"}")
+        return true
+    }
+    msg_raw(p, "{\"color\":\"red\",\"text\":\"No demo is being recorded\"}")
+    return true
+}
+
+fn cmd_playdemo(p, c, t) {
+    if (len(t) < 2) { return err_incomplete(p, c, "playdemo") }
+    if (len(t) > 2) { return err_bad_arg(p, c, "playdemo ", t[2][0], "command.unknown.argument") }
+    if (demo_play(t[1][0])) {
+        msg_raw(p, "{\"text\":\"Playing demo '" + esc(t[1][0]) + "' - ghosts re-walk the recorded path\"}")
+        return true
+    }
+    msg_raw(p, "{\"color\":\"red\",\"text\":\"Could not play demo '" + esc(t[1][0]) + "' - no such demo, a recording is active, it is already playing, or nothing was recorded\"}")
+    return true
+}
+
+fn cmd_deletedemo(p, c, t) {
+    if (len(t) < 2) { return err_incomplete(p, c, "deletedemo") }
+    if (len(t) > 2) { return err_bad_arg(p, c, "deletedemo ", t[2][0], "command.unknown.argument") }
+    if (demo_delete(t[1][0])) {
+        msg_raw(p, "{\"text\":\"Deleted demo '" + esc(t[1][0]) + "'\"}")
+        return true
+    }
+    msg_raw(p, "{\"color\":\"red\",\"text\":\"No demo named '" + esc(t[1][0]) + "'\"}")
+    return true
+}
+
+# /lsdemo: one line listing every demo in CREATION order (oldest
+# first) with the count; an empty registry -> a pointer to /record.
+# demo_list() rides as a PARAMETER (lists never live in globals —
+# the pool-copy rule); the ", " join is the same O(n^2) concat as
+# /list (toy scale — documented, not fixed).
+
+fn cmd_lsdemo(p, c, t) {
+    if (len(t) > 1) { return err_bad_arg(p, c, "lsdemo ", t[1][0], "command.unknown.argument") }
+    return lsdemo_go(p, demo_list())
+}
+
+fn lsdemo_go(p, ds) {
+    if (len(ds) == 0) {
+        msg_raw(p, "{\"text\":\"No demos recorded - /record <name> to start one\"}")
+        return true
+    }
+    msg_raw(p, "{\"text\":\"Demos (" + len(ds) + "): " + lsdemo_join(ds, 0, "") + "\"}")
+    return true
+}
+
+fn lsdemo_join(ds, i, acc) {
+    while (i < len(ds)) {
+        if (i > 0) { acc = acc + ", " }
+        acc = acc + esc(ds[i])
+        i = i + 1
+    }
+    return acc
+}
+
+# ---- the brigadier error shapes (captured 2026-12-16, all four) --------
+# Every helper here RETURNS true — an error shape is a claimed command,
+# never a fail-open. err_prefix_comp renders the parsed-prefix
+# component: <= 10 chars whole, else the vanilla exception-display
+# truncation "..." + the last 10 (re-verified on /time query).
+
+fn err_prefix_comp(prefix) {
+    if (len(prefix) <= 10) {
+        return "{\"text\":\"" + esc(prefix) + "\"}"
+    }
+    return "{\"text\":\"...\"},{\"text\":\"" + esc(substr(prefix, len(prefix) - 10, 10)) + "\"}"
+}
+
+# Incomplete: a known command stopped at a missing argument. First
+# message = unknown.command (same as the unknown-command pair);
+# second = the gray suggest-wrapper with the parsed prefix PLAIN —
+# no underline, no leading empty (the captured bare-/time shape).
+
+fn err_incomplete(p, c, prefix) {
+    msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"translate\":\"command.unknown.command\"}],\"text\":\"\"}")
+    msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"color\":\"gray\",\"clickEvent\":{\"action\":\"suggest_command\",\"value\":\"/" + esc(c) + "\"},\"extra\":[" + err_prefix_comp(prefix) + ",{\"italic\":true,\"color\":\"red\",\"translate\":\"command.context.here\"}],\"text\":\"\"}],\"text\":\"\"}")
+    return true
+}
+
+# The bad-argument pair's second message: gray wrapper suggesting
+# "/<typed>", extra = [prefix component(s), {underlined red, bad},
+# {italic red context.here}].
+
+fn err_bad_pair_second(p, c, prefix, bad) {
+    msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"color\":\"gray\",\"clickEvent\":{\"action\":\"suggest_command\",\"value\":\"/" + esc(c) + "\"},\"extra\":[" + err_prefix_comp(prefix) + ",{\"underlined\":true,\"color\":\"red\",\"text\":\"" + esc(bad) + "\"},{\"italic\":true,\"color\":\"red\",\"translate\":\"command.context.here\"}],\"text\":\"\"}],\"text\":\"\"}")
+}
+
+# Bad argument: first = red + the key, then the pair's second half.
+# `bad` is whatever the caller underlines — a token (/time,
+# /gamemode) or a to-end slice (/give); C's two call sites differ and
+# so do we.
+
+fn err_bad_arg(p, c, prefix, bad, key) {
+    msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"translate\":\"" + key + "\"}],\"text\":\"\"}")
+    err_bad_pair_second(p, c, prefix, bad)
+    return true
+}
+
+# The whole-input pair: the failure position is the START of the
+# input — leading empty + the ENTIRE typed string underlined
+# (/foobar, /give @e).
+
+fn err_pair_whole(p, c, key) {
+    msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"translate\":\"" + key + "\"}],\"text\":\"\"}")
+    msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"color\":\"gray\",\"clickEvent\":{\"action\":\"suggest_command\",\"value\":\"/" + esc(c) + "\"},\"extra\":[{\"text\":\"\"},{\"underlined\":true,\"color\":\"red\",\"text\":\"" + esc(c) + "\"},{\"italic\":true,\"color\":\"red\",\"translate\":\"command.context.here\"}],\"text\":\"\"}],\"text\":\"\"}")
+    return true
+}
+
+# Bad gamemode: vanilla's enum-argument shape — NO gray wrapper and NO
+# click event (captured verbatim): extra = [{"text":"..."},
+# {"text":"mode <bad>"}, {italic red context.here}].
+
+fn err_gamemode_invalid(p, bad) {
+    msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"translate\":\"argument.gamemode.invalid\",\"with\":[\"" + esc(bad) + "\"]}],\"text\":\"\"}")
+    msg_raw(p, "{\"color\":\"red\",\"extra\":[{\"text\":\"...\"},{\"text\":\"mode " + esc(bad) + "\"},{\"italic\":true,\"color\":\"red\",\"translate\":\"command.context.here\"}],\"text\":\"\"}")
+    return true
+}

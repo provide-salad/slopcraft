@@ -243,15 +243,18 @@ def login_to_play(c, name):
     """handshake + login_start + teleport_confirm through Join Game."""
     handshake_login(c, name)
     pids = []
-    for _ in (0x03, 0x02, 0x28):
+    for _ in (0x02, 0x28):
         pid, body = c.read_packet(timeout=10)
         pids.append(pid)
         if pid == 0x02:
             c.uuid = body[:16]
         if pid == 0x28:
             c.entity_id = struct.unpack_from(">i", body, 0)[0]
-    check(pids == [0x03, 0x02, 0x28],
-          "login -> Set Compression -> Login Success -> Join Game", str(pids))
+    # Set Compression is OMITTED at threshold -1 — vanilla parity (vanilla
+    # sends the packet only when threshold >= 0; aligned 2026-12-19).
+    check(pids == [0x02, 0x28],
+          "login -> Login Success -> Join Game (no Set Compression at -1)",
+          str(pids))
     c.send(packet(0x00, varint(1)))  # teleport_confirm
 
 

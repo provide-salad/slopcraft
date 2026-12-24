@@ -1,0 +1,7 @@
+# M32 fixture: claims the server-list status response with a JSON
+# string. tests/test_m32_status.py pins the claimed bytes verbatim on
+# the wire (both engines): the handler's string goes out as the STATUS
+# 0x00 response payload exactly as returned.
+on status() {
+    return "{\"version\":{\"name\":\"1.20.1\",\"protocol\":763},\"players\":{\"max\":7,\"online\":3},\"description\":{\"text\":\"scripted MOTD\"},\"favicon\":\"\"}"
+}

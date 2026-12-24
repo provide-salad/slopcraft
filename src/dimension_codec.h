@@ -14,8 +14,9 @@
  *
  * Source of truth: dimension_codec.bin, captured byte-for-byte from a
  * real vanilla 1.20.1 server (tools/capture_joingame.py). The blob was
- * deleted from the tree in c975d7f — restore it with
- * `git show c975d7f^:dimension_codec.bin` if you need to regenerate.
+ * deleted from the tree in c975d7f — a documented ghost (PLAN.md's
+ * ghost note: the pre-squash objects are unrecoverable), so it cannot
+ * be restored from git; re-capture it with tools/capture_joingame.py.
  * Don't hand-edit the generated file; its banner records the capture's
  * length + sha256, and the tests fail on any drift from that
  * fingerprint.

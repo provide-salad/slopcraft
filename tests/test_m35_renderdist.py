@@ -13,9 +13,10 @@ Scenarios:
 
   vd_grow   — Client Information with viewDistance 4: after the default
               25-chunk burst, exactly the 56-chunk ring out to the 9x9
-              window; movement inside the window is quiet; a move out
-              re-centers with the exact 45-chunk strip of a radius-4
-              window.
+              window; movement WITHIN a chunk is quiet; chunk crossings
+              stream the exact entering-column deltas of a radius-4
+              window (the pre-fix "quiet inside window" behavior left
+              void ahead of a walker).
   vd_shrink — viewDistance 8 (264-chunk ring to 17x17), then back to 2:
               the shrink streams NOTHING (the new window is inside the
               old one), and stream-on-move resumes with the exact
@@ -193,11 +194,13 @@ def login_to_play(c):
     packets up to Join Game."""
     handshake_login(c, "RenderBot")
     pids = []
-    for want in (0x03, 0x02, 0x28):
+    for want in (0x02, 0x28):
         pid, _ = c.read_packet(timeout=10)
         pids.append(pid)
-    check(pids == [0x03, 0x02, 0x28],
-          "login -> Set Compression -> Login Success -> Join Game", str(pids))
+    # Set Compression omitted at threshold -1 — vanilla parity.
+    check(pids == [0x02, 0x28],
+          "login -> Login Success -> Join Game (no Set Compression at -1)",
+          str(pids))
     c.send(packet(0x00, varint(1)))  # teleport_confirm
 
 
@@ -255,7 +258,7 @@ def expect_death(c, what):
 
 
 def sc_grow():
-    """viewDistance 4: delta ring, quiet inside, exact strip on the move."""
+    """viewDistance 4: delta ring, quiet within a chunk, crossing deltas."""
     c = Conn()
     try:
         login_to_play(c)
@@ -273,24 +276,36 @@ def sc_grow():
               "window (missing %s, extra %s)"
               % (sorted(want - delta), sorted(delta - want)))
 
-        # Movement inside the grown window: ZERO new chunks.
-        move_packet(c, 24.0, 65.0, 8.0)  # chunk (1, 0)
+        # Wiggle WITHIN chunk 0 (same chunk): ZERO new chunks — the window
+        # is unchanged (fast path).
+        move_packet(c, 8.0, 65.0, 8.0)  # still chunk (0, 0)
         inside = collect(c, 0, timeout=4, quiet=1.0)
         check(not inside,
-              "movement inside the window sends no chunks (got %s)"
+              "movement within the same chunk sends no chunks (got %s)"
               % sorted(inside))
 
-        # Out to chunk (5, 0): re-center at radius 4. New window x 1..9,
-        # skip-set x -4..4 -> delta x 5..9, z -4..4 = 45 chunks.
-        move_packet(c, 88.0, 65.0, 8.0)
-        strip = collect(c, 45, timeout=30)
-        want2 = {(x, z) for x in range(5, 10) for z in range(-4, 5)}
-        check(strip == want2,
-              "move to chunk (5,0) at radius 4 streams the exact 45-chunk "
-              "strip (missing %s, extra %s)"
-              % (sorted(want2 - strip), sorted(strip - want2)))
-        print("[PASS] grow: viewDistance 4 -> 56-chunk ring, quiet inside, "
-              "exact 45-chunk strip on the move")
+        # Cross to chunk (1, 0): a 1-chunk crossing streams the one
+        # entering column x=5 (9 chunks). This is the case the pre-fix
+        # "quiet inside window" behavior skipped (void ahead).
+        move_packet(c, 24.0, 65.0, 8.0)  # chunk (1, 0)
+        crossed = collect(c, 9, timeout=30)
+        want2 = {(5, z) for z in range(-4, 5)}
+        check(crossed == want2,
+              "crossing to chunk (1,0) at radius 4 streams the 9-chunk "
+              "entering column x=5 (missing %s, extra %s)"
+              % (sorted(want2 - crossed), sorted(crossed - want2)))
+
+        # Cross to chunk (5, 0): a 4-chunk crossing streams the entering
+        # columns x=6..9 (36 chunks); x=5 was sent in the previous step.
+        move_packet(c, 88.0, 65.0, 8.0)  # chunk (5, 0)
+        strip = collect(c, 36, timeout=30)
+        want3 = {(x, z) for x in range(6, 10) for z in range(-4, 5)}
+        check(strip == want3,
+              "crossing to chunk (5,0) at radius 4 streams the exact "
+              "36-chunk delta x=6..9 (missing %s, extra %s)"
+              % (sorted(want3 - strip), sorted(strip - want3)))
+        print("[PASS] grow: viewDistance 4 -> 56-chunk ring, quiet within "
+              "chunk, exact crossing deltas on the move")
     finally:
         c.close()
 

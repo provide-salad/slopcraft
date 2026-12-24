@@ -22,8 +22,10 @@
  *      the difference between "joins" and "crash on join". The capture
  *      blob itself was deleted from the tree (commit c975d7f); the
  *      fingerprint keeps the byte-exactness guarantee without the
- *      file. Restore the blob with `git show
- *      c975d7f^:dimension_codec.bin` if you ever need to re-derive it.
+ *      file. c975d7f is a documented ghost (PLAN.md: the pre-squash
+ *      objects are unrecoverable), so the blob cannot be restored from
+ *      git; re-capture it with tools/capture_joingame.py if you ever
+ *      need to re-derive it.
  *
  * Plus a few failure-model checks: the sticky bad flag, no-op writes
  * after failure, and the frame-stack depth limit.

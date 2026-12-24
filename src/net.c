@@ -14,6 +14,7 @@
 #include "net.h"
 #include "packets.h"
 #include "protocol.h"
+#include "config.h" /* slp_cfg — the compression threshold at accept */
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -28,6 +29,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
 
 /* ---------------- logging ---------------- */
 
@@ -163,6 +165,10 @@ conn *net_accept(net_server *s)
     c->fd = fd;
     c->state = CONN_HANDSHAKE;
     c->spawn_slot = -1;   /* calloc zeroes it; 0 is a real slot */
+    /* M11: compression state comes from the config, taken once at accept
+     * (config_load_file ran before the server ever listened). compressed
+     * stays false until Set Compression with threshold >= 0 goes out. */
+    c->comp_threshold = slp_cfg.compression_threshold;
     /* Until the client's Client Information says otherwise, the streamed
      * chunk window is the default-radius island (see net.h). */
     c->view_radius = SLOPCRAFT_CHUNK_RADIUS_DEFAULT;
@@ -241,26 +247,111 @@ void net_conn_send(conn *c, const void *data, size_t len)
     }
     memcpy(c->wbuf + c->wlen, data, len);
     c->wlen += len;
+    /*
+     * M38 encryption chokepoint: once the shared secret is installed, every
+     * byte queued here is wrapped by the server->client CFB8 stream. The
+     * whole framed packet (outer length + id + body, compression already
+     * applied by packet_block) is the stream's input, and the register
+     * advances continuously across calls — batches are one call, so they
+     * stay one continuous stream. In-place on the just-queued slice avoids
+     * a second buffer.
+     */
+    if (c->encrypted)
+        cfb8_encrypt(&c->enc_out, c->wbuf + c->wlen - len, len);
     conn_try_flush(c);
+}
+
+/*
+ * M11: fill `blk` with the wire "block" of one packet — everything the
+ * outer length VarInt covers:
+ *   compression off:          the payload itself
+ *   on, payload < threshold:  VarInt 0 (the "uncompressed" dataLen marker)
+ *                             + the raw payload
+ *   on, payload >= threshold: VarInt payloadLen + the zlib stream
+ * The rule is vanilla's, decompiled from the 1.20.1 jar's compression
+ * encoder (sc.class: `readable < threshold -> writeVarInt(0) + raw`) and
+ * capture-proven against 25599 at thresholds 0 and 64 (zero framing
+ * failures across 14,584 packets). compress2 into a compressBound-sized
+ * scratch cannot overflow; any failure sets oom loudly.
+ */
+static void packet_block(conn *c, wbuf *blk, const uint8_t *payload, size_t len)
+{
+    if (!c->compressed) {
+        wbuf_bytes(blk, payload, len);
+        return;
+    }
+    if ((int)len < c->comp_threshold) {
+        wbuf_varint(blk, 0);
+        wbuf_bytes(blk, payload, len);
+        return;
+    }
+    uLong bound = compressBound((uLong)len);
+    if (c->ccap < bound) {
+        uint8_t *p = realloc(c->cbuf, bound);
+        if (!p) {
+            slp_log("OOM compression scratch fd %d (%lu bytes)", c->fd,
+                    (unsigned long)bound);
+            blk->oom = true;
+            return;
+        }
+        c->cbuf = p;
+        c->ccap = (size_t)bound;
+    }
+    uLong clen = bound;
+    if (compress2(c->cbuf, &clen, payload, len, Z_DEFAULT_COMPRESSION) != Z_OK) {
+        /* Cannot happen with a compressBound-sized dest; loud anyway. */
+        slp_log("fd %d: compress2 failed on %zu-byte packet — dropping",
+                c->fd, len);
+        blk->oom = true;
+        return;
+    }
+    wbuf_varint(blk, (uint32_t)len);  /* dataLen = the ORIGINAL payload length */
+    wbuf_bytes(blk, c->cbuf, (size_t)clen);
+}
+
+void net_conn_append_packet(conn *c, wbuf *out, const uint8_t *payload,
+                            size_t len)
+{
+    if (len == 0)
+        return;
+    wbuf blk;
+    wbuf_init(&blk);
+    packet_block(c, &blk, payload, len);
+    if (blk.oom) {
+        out->oom = true;
+        wbuf_free(&blk);
+        return;
+    }
+    wbuf_varint(out, (uint32_t)blk.len);
+    wbuf_bytes(out, blk.data, blk.len);
+    wbuf_free(&blk);
 }
 
 void net_conn_send_packet(conn *c, const void *payload, size_t len)
 {
-    if (c->dead)
+    if (c->dead || len == 0)
         return;
-    /* Prepend the VarInt length prefix, then hand the whole thing to the
-     * raw queue. Two buffers because VarInt widths aren't known until the
-     * payload is built; a memcpy of a kilobyte is nobody's problem here. */
-    wbuf w;
+    /* One block buffer + one framed buffer: the VarInt widths aren't known
+     * until the block is built; a memcpy of a kilobyte is nobody's problem
+     * here. Compression (M11) happens inside packet_block. */
+    wbuf blk, w;
+    wbuf_init(&blk);
     wbuf_init(&w);
-    wbuf_varint(&w, (uint32_t)len);
-    wbuf_bytes(&w, payload, len);
-    if (w.oom) {
+    packet_block(c, &blk, payload, len);
+    if (blk.oom) {
         slp_log("fd %d: OOM framing %zu-byte packet — dropping", c->fd, len);
         c->dead = true;
     } else {
-        net_conn_send(c, w.data, w.len);
+        wbuf_varint(&w, (uint32_t)blk.len);
+        wbuf_bytes(&w, blk.data, blk.len);
+        if (w.oom) {
+            slp_log("fd %d: OOM framing %zu-byte packet — dropping", c->fd, len);
+            c->dead = true;
+        } else {
+            net_conn_send(c, w.data, w.len);
+        }
     }
+    wbuf_free(&blk);
     wbuf_free(&w);
 }
 
@@ -314,6 +405,8 @@ void net_conn_free(conn *c)
 
     free(c->rbuf);
     free(c->wbuf);
+    free(c->cbuf);   /* M11 compression scratch (never allocated if off) */
+    free(c->dbuf);   /* M11 decompression scratch */
     free(c);
 }
 
@@ -338,6 +431,20 @@ static void conn_drain_socket(conn *c)
         }
         ssize_t n = read(c->fd, c->rbuf + c->rlen, c->rcap - c->rlen);
         if (n > 0) {
+            /*
+             * M38 decryption chokepoint: once the secret is installed, the
+             * client->server bytes are unwrapped by the inbound CFB8 stream
+             * BEFORE conn_process_packets ever sees them. Each read chunk is
+             * decrypted in order, so the register advances continuously
+             * across reads (TCP fragmentation is irrelevant to CFB8). The
+             * Encryption Response itself arrives while encrypted is still
+             * false (plaintext), and the client sends nothing encrypted
+             * until it has our Login Success — so plaintext and ciphertext
+             * never share a read.
+             */
+            if (c->encrypted) {
+                cfb8_decrypt(&c->enc_in, c->rbuf + c->rlen, (size_t)n);
+            }
             c->rlen += (size_t)n;
             continue;
         }
@@ -354,6 +461,46 @@ static void conn_drain_socket(conn *c)
         c->dead = true;
         return;
     }
+}
+
+/*
+ * M11: inflate one zlib stream into the connection's decompression
+ * scratch (grown to `want`). Returns the buffer, or NULL when the stream
+ * is corrupt, truncated, or inflated to a length OTHER than `want` —
+ * vanilla's encoder writes the original payload length as dataLen and its
+ * decoder trusts it, so a mismatch is a protocol violation, not a packet
+ * to guess at. Trailing bytes inside the block are rejected too: one
+ * stream, exactly, per packet.
+ */
+static uint8_t *conn_inflate(conn *c, const uint8_t *src, size_t srclen,
+                             size_t want)
+{
+    if (c->dcap < want) {
+        size_t ncap = c->dcap ? c->dcap : 4096;
+        while (ncap < want)
+            ncap *= 2;
+        uint8_t *p = realloc(c->dbuf, ncap);
+        if (!p) {
+            slp_log("OOM decompression buffer fd %d (%zu bytes)", c->fd, want);
+            return NULL;
+        }
+        c->dbuf = p;
+        c->dcap = ncap;
+    }
+    z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    if (inflateInit(&zs) != Z_OK)
+        return NULL;
+    zs.next_in = (Bytef *)src;
+    zs.avail_in = (uInt)srclen;
+    zs.next_out = c->dbuf;
+    zs.avail_out = (uInt)want;
+    int ret = inflate(&zs, Z_FINISH);
+    bool ok = (ret == Z_STREAM_END &&
+               zs.total_out == (uLong)want &&
+               zs.avail_in == 0);
+    inflateEnd(&zs);
+    return ok ? c->dbuf : NULL;
 }
 
 /*
@@ -400,8 +547,61 @@ static void conn_process_packets(conn *c)
         if (c->rlen < vpos + (size_t)len)
             return;
 
-        /* 4. dispatch (packets.c may kill/close the connection) */
-        packets_handle(c, c->rbuf + vpos, (size_t)len);
+        /* 4. dispatch (packets.c may kill/close the connection).
+         *
+         * M11: once Set Compression (threshold >= 0) has gone out, every
+         * inbound packet carries the compressed framing — VarInt dataLen,
+         * then either the raw payload (dataLen 0: the marker) or a zlib
+         * stream that MUST inflate to exactly dataLen bytes. */
+        const uint8_t *payload = c->rbuf + vpos;
+        size_t plen = (size_t)len;
+        if (c->compressed) {
+            size_t off = vpos;
+            size_t end = vpos + (size_t)len;
+            uint64_t dlen = 0;
+            int shift = 0;
+            bool have_dlen = false;
+            while (off < end) {
+                uint8_t b = c->rbuf[off++];
+                dlen |= (uint64_t)(b & 0x7F) << shift;
+                if ((b & 0x80) == 0) {
+                    have_dlen = true;
+                    break;
+                }
+                shift += 7;
+                if (shift >= 35)
+                    break; /* five continuation bytes: malformed */
+            }
+            if (!have_dlen) {
+                slp_log("fd %d: compressed frame without a dataLen — dropping",
+                        c->fd);
+                c->dead = true;
+                return;
+            }
+            if (dlen == 0) {
+                /* raw marker: the rest of the block IS the packet */
+                payload = c->rbuf + off;
+                plen = end - off;
+            } else {
+                if (dlen > SLOPCRAFT_MAX_PACKET) {
+                    slp_log("fd %d: decompression bomb (dataLen %llu) — dropping",
+                            c->fd, (unsigned long long)dlen);
+                    c->dead = true;
+                    return;
+                }
+                uint8_t *out = conn_inflate(c, c->rbuf + off, end - off,
+                                            (size_t)dlen);
+                if (!out) {
+                    slp_log("fd %d: bad zlib stream (dataLen %llu) — dropping",
+                            c->fd, (unsigned long long)dlen);
+                    c->dead = true;
+                    return;
+                }
+                payload = out;
+                plen = (size_t)dlen;
+            }
+        }
+        packets_handle(c, payload, plen);
         if (c->dead || c->closing)
             return;
 

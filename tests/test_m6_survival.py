@@ -57,6 +57,20 @@ check = t.check
 Fail = t.Fail
 
 
+def drop_script(script):
+    """Remove a temp .slp script AND the VM engine's bytecode cache beside
+    it. libslpvm.so writes <script>.slpbc next to the script at load time
+    (the M13 disk cache); the tree-walker engine never writes it, so the
+    sibling may not exist. Best-effort on both — cleanup must not raise,
+    and a leaked .slpbc is a per-run /tmp leak this helper exists to end.
+    """
+    for p in (script, script + ".slpbc"):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
 class ScratchServer:
     """A second slopcraft instance with its own config file."""
 
@@ -165,15 +179,17 @@ def parse_player_info_gamemode(body):
 def join_and_check(c, name, expect_gamemode):
     """login_to_play + Join Game gamemode + batch shape + 0x3a gamemode."""
     t.handshake_login(c, name)
-    # login flow: Set Compression, Login Success, Join Game
+    # login flow: Login Success, Join Game (Set Compression omitted at -1)
     pids = []
     join_game = None
-    for _ in range(3):
+    for _ in range(2):
         pid, body = c.read_packet(timeout=10)
         pids.append(pid)
         if pid == 0x28:
             join_game = body
-    check(pids == [0x03, 0x02, 0x28], "login flow pids", str(pids))
+    # Set Compression omitted at threshold -1 — vanilla parity.
+    check(pids == [0x02, 0x28], "login flow pids (no Set Compression at -1)",
+          str(pids))
     gm = join_game[5]  # i32 entityId, bool isHardcore, u8 gameMode
     check(gm == expect_gamemode,
           "Join Game gameMode == %d" % expect_gamemode, gm)

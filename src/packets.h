@@ -22,6 +22,7 @@
 
 #include "net.h"
 #include "script.h"
+#include "store.h" /* M15: slp_store_attach carries the persistent store */
 
 /*
  * Handle one length-delimited packet (payload = packet-ID VarInt + body).
@@ -51,5 +52,13 @@ void packets_player_leave(conn *c);
  * slp_script_init() when slopcraft.conf has a `script` key.
  */
 extern const slp_host slp_host_packets;
+
+/*
+ * M15: hand the persistent store to the bridge. main() calls this once
+ * at startup (after the config's "store" key is read) with the store*
+ * from store_open(); NULL disables storage. The slp_host store
+ * callbacks above serve every save/load builtin through it.
+ */
+void slp_store_attach(store *s);
 
 #endif /* SLOPCRAFT_PACKETS_H */

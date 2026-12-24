@@ -19,9 +19,11 @@ triggering a re-center) for SOAK seconds. Checks:
   * the server process stays alive and its RSS stays flat (needs the
     server pid; Linux /proc only)
 
-Last full run 2026-12-15 (300 s, dev server): 2543 chunks, 143
-re-center bursts, 0 dups-in-window, 0 kicks, RSS 2792 -> 3176 KB
-(bounded, allocator arena growth).
+Last full run 2026-12-20 (300 s, scratch default-config server):
+2543 chunks, 143 re-center bursts, 0 dups-in-window, 0 kicks, RSS
+2592 -> 2240 KB (flat/bounded). The chunk and re-center counts are
+IDENTICAL to the 2026-12-15 run — the walk is seed-deterministic, so
+the counts are reproducible; only RSS varies with allocator state.
 
 Usage:  ./slopcraft &   then
         python3 tests/test_m3_soak.py [host] [port] [seconds] [server-pid]
@@ -34,6 +36,7 @@ import socket
 import struct
 import sys
 import time
+import zlib
 
 HOST = sys.argv[1] if len(sys.argv) > 1 else '127.0.0.1'
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 25565
@@ -63,6 +66,20 @@ def packet(pid, body=b''):
     return varint(len(payload)) + payload
 
 
+def read_varint_at(b, i):
+    """VarInt at byte i -> (value, next_index)."""
+    n = 0
+    shift = 0
+    while True:
+        x = b[i]
+        i += 1
+        n |= (x & 0x7F) << shift
+        if not x & 0x80:
+            break
+        shift += 7
+    return n, i
+
+
 def rss_kb(pid):
     try:
         with open('/proc/%s/status' % pid) as f:
@@ -79,14 +96,34 @@ def main():
     s = socket.create_connection((HOST, PORT), timeout=10)
     s.settimeout(1.0)
     buf = b''
+    # Compression state — auto-detected from Set Compression (vanilla
+    # rule: the client flips ON RECEIPT when threshold >= 0). Works
+    # against a raw server (compressed stays False, byte-identical to
+    # the pre-compression soak) and a compression-enabled one.
+    compressed = False
+    thr = -1
     hs = varint(763) + string(HOST) + struct.pack('>H', PORT) + varint(2)
     s.sendall(packet(0x00, hs))
     s.sendall(packet(0x00, string('SoakBot') + b'\x00'))
 
+    def send_packet(pid, body=b''):
+        """Frame one packet per the vanilla encoder rule once the flip
+        happened; raw framing before it (handshake/login_start)."""
+        nonlocal compressed
+        pay = varint(pid) + body
+        if compressed:
+            if len(pay) < thr:
+                block = varint(0) + pay              # raw marker
+            else:
+                block = varint(len(pay)) + zlib.compress(pay)
+            s.sendall(varint(len(block)) + block)
+        else:
+            s.sendall(varint(len(pay)) + pay)
+
     def read_packet():
-        nonlocal buf
+        nonlocal buf, compressed, thr
         while True:
-            # length varint
+            # outer length varint
             num, shift, done = 0, 0, False
             while not done:
                 while not buf:
@@ -105,25 +142,55 @@ def main():
                 if not d:
                     raise ConnectionError('closed mid-packet')
                 buf += d
-            payload = buf[:num]
+            block = buf[:num]
             buf = buf[num:]
-            pid, shift, i = 0, 0, 0
-            while True:
-                b = payload[i]
-                i += 1
-                pid |= (b & 0x7F) << shift
-                if not b & 0x80:
-                    break
-                shift += 7
-            return pid, payload[i:]
 
-    # join
+            if not compressed:
+                pid, i = read_varint_at(block, 0)
+                return pid, block[i:]
+
+            # compressed framing: dataLen varint + (raw | zlib)
+            dlen, off = read_varint_at(block, 0)
+            data = block[off:]
+            if dlen == 0:
+                pass                                   # raw marker
+            else:
+                try:
+                    data = zlib.decompress(data)
+                except zlib.error as e:
+                    raise ConnectionError('inbound zlib corrupt: %r' % e)
+                if len(data) != dlen:
+                    raise ConnectionError('dataLen %d != inflated %d'
+                                          % (dlen, len(data)))
+            pid, i = read_varint_at(data, 0)
+            return pid, data[i:]
+
+    # join — read packets until Join Game; flip compression the MOMENT
+    # Set Compression arrives, because the packets after it are already
+    # framed per the threshold (the client's decoder flips on receipt).
+    # Vanilla sends Set Compression ONLY at threshold >= 0 — at -1 the
+    # packet is omitted entirely, so the join length varies (2 or 3).
     pids = []
-    for _ in range(3):
-        pid, _ = read_packet()
+    while True:
+        pid, body = read_packet()
         pids.append(pid)
-    assert pids == [0x03, 0x02, 0x28], pids
-    s.sendall(packet(0x00, varint(1)))          # teleport_confirm
+        if pid == 0x03:
+            # Set Compression: body is the threshold varint. VarInt is
+            # 32-bit two's complement — -1 rides as ff ff ff ff 0f and
+            # decodes unsigned to 4294967295; sign-extend so -1 stays -1.
+            thr, _ = read_varint_at(body, 0)
+            if thr >= 0x80000000:
+                thr -= 0x100000000
+            if thr >= 0:
+                compressed = True
+        if pid == 0x28:
+            break
+    # Invariant: Join Game arrived, and compression is ON exactly when
+    # Set Compression was seen (vanilla's rule).
+    assert pids[-1] == 0x28 and compressed == (0x03 in pids), pids
+    print('compression: %s (threshold %d)'
+          % ('ON' if compressed else 'off', thr), flush=True)
+    send_packet(0x00, varint(1))                       # teleport_confirm
     print('joined; soaking %ds (server pid %s)' % (SECS, PID or '?'),
           flush=True)
 
@@ -145,7 +212,7 @@ def main():
             while True:
                 pid, body = read_packet()
                 if pid == 0x23:
-                    s.sendall(packet(0x12, body))
+                    send_packet(0x12, body)
                 elif pid == 0x1A:
                     kicks += 1
                     print('KICK at t=%.1f' % now, flush=True)
@@ -166,7 +233,7 @@ def main():
             last_move = now
             x += random.uniform(-28, 28)
             z += random.uniform(-28, 28)
-            s.sendall(packet(0x14, struct.pack('>dddB', x, 65.0, z, 1)))
+            send_packet(0x14, struct.pack('>dddB', x, 65.0, z, 1))
         # detect re-centers: a burst of >=10 chunks within 0.5 s
         recent = sum(1 for t in cur_window.values() if now - t < 0.5)
         if recent >= 10:

@@ -15,6 +15,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h> /* INT_MIN/INT_MAX — the compression_threshold bound */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,8 +45,20 @@ void config_init(slp_config *cfg)
     cfg->max_players = DEF_MAX_PLAYERS;
     cfg->port = SLP_DEFAULT_PORT;
     cfg->gamemode = DEF_GAME_MODE;
+    cfg->compression_threshold = -1; /* off until configured (M11) */
     cfg->welcome_message[0] = '\0'; /* off unless configured */
     cfg->script_path[0] = '\0';     /* off unless configured */
+    cfg->script_engine[0] = '\0';   /* empty = the libslp.so default */
+    cfg->store_path[0] = '\0';      /* M15: storage off unless configured */
+    cfg->world_save_path[0] = '\0'; /* Track D: overlay persistence off
+                                     * unless configured */
+    cfg->player_save_path[0] = '\0'; /* Track D2: player persistence off
+                                      * unless configured */
+    cfg->world_seed = 0;            /* Track A: flat by default; the seed
+                                     * only matters once seeded */
+    cfg->world_seeded = false;      /* Track A: the byte-exact flat pins
+                                     * require flat as the default */
+    cfg->encryption = false;        /* M38: plaintext wire until configured */
     snprintf(cfg->server_full_message, sizeof cfg->server_full_message,
              "%s", DEF_SERVER_FULL);
 }
@@ -106,9 +119,29 @@ static void apply_port(slp_config *cfg, const char *key, const char *val,
     cfg->port = (int)v;
 }
 
-/* M6: the Join Game gameMode byte. Two accepted words (case-insensitive);
- * anything else warns and keeps the current value — a typo'd gamemode
- * should cost a log line, not the server's boot. */
+/* M11: the vanilla network-compression-threshold. Any integer is legal:
+ * < 0 disables compression (Set Compression goes out as -1), >= 0 enables
+ * it (payloads < threshold get the dataLen-0 raw marker, the rest are
+ * zlib). Garbage warns and keeps the current value, like every other key. */
+static void apply_compression_threshold(slp_config *cfg, const char *key,
+                                        const char *val, int lineno)
+{
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(val, &end, 10);
+    if (!end || end == val || *end != '\0' || errno == ERANGE ||
+        v < INT_MIN || v > INT_MAX) {
+        slp_log("config line %d: %s '%s' not a whole number — keeping %d",
+                lineno, key, val, cfg->compression_threshold);
+        return;
+    }
+    cfg->compression_threshold = (int)v;
+}
+
+/* M6: the Join Game gameMode byte. The four vanilla gamemodes
+ * (minecraft.wiki "Game mode"), case-insensitive; anything else warns and
+ * keeps the current value — a typo'd gamemode should cost a log line, not
+ * the server's boot. */
 static void apply_gamemode(slp_config *cfg, const char *key, const char *val,
                            int lineno)
 {
@@ -116,9 +149,62 @@ static void apply_gamemode(slp_config *cfg, const char *key, const char *val,
         cfg->gamemode = SLP_GAMEMODE_SURVIVAL;
     } else if (strcasecmp(val, "creative") == 0) {
         cfg->gamemode = SLP_GAMEMODE_CREATIVE;
+    } else if (strcasecmp(val, "adventure") == 0) {
+        cfg->gamemode = SLP_GAMEMODE_ADVENTURE;
+    } else if (strcasecmp(val, "spectator") == 0) {
+        cfg->gamemode = SLP_GAMEMODE_SPECTATOR;
     } else {
-        slp_log("config line %d: %s '%s' not 'survival' or 'creative' — "
-                "keeping %d", lineno, key, val, cfg->gamemode);
+        slp_log("config line %d: %s '%s' not survival/creative/adventure/"
+                "spectator — keeping %d", lineno, key, val, cfg->gamemode);
+    }
+}
+
+/* Track A: the seeded-world PRNG seed. Any int64 is legal (vanilla seeds
+ * are arbitrary 64-bit values, so there is no range gate — only garbage
+ * warns and keeps the current value, like every other key). */
+static void apply_world_seed(slp_config *cfg, const char *key, const char *val,
+                             int lineno)
+{
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(val, &end, 10);
+    if (!end || end == val || *end != '\0' || errno == ERANGE) {
+        slp_log("config line %d: %s '%s' not a whole number — keeping %lld",
+                lineno, key, val, (long long)cfg->world_seed);
+        return;
+    }
+    cfg->world_seed = (int64_t)v;
+}
+
+/* Track A: flat|seeded. Flat is the default and what the byte-exact flat
+ * pins require; anything else warns and keeps the current value. */
+static void apply_world_type(slp_config *cfg, const char *key, const char *val,
+                             int lineno)
+{
+    if (strcasecmp(val, "flat") == 0) {
+        cfg->world_seeded = false;
+    } else if (strcasecmp(val, "seeded") == 0) {
+        cfg->world_seeded = true;
+    } else {
+        slp_log("config line %d: %s '%s' not 'flat' or 'seeded' — keeping %s",
+                lineno, key, val, cfg->world_seeded ? "seeded" : "flat");
+    }
+}
+
+/* M38: the optional login-encryption switch. on|off (case-insensitive);
+ * anything else warns and keeps the current value, like every other key. */
+static void apply_encryption(slp_config *cfg, const char *key,
+                             const char *val, int lineno)
+{
+    if (strcasecmp(val, "on") == 0 || strcasecmp(val, "true") == 0 ||
+        strcmp(val, "1") == 0) {
+        cfg->encryption = true;
+    } else if (strcasecmp(val, "off") == 0 || strcasecmp(val, "false") == 0 ||
+               strcmp(val, "0") == 0) {
+        cfg->encryption = false;
+    } else {
+        slp_log("config line %d: %s '%s' not on/off — keeping %s",
+                lineno, key, val, cfg->encryption ? "on" : "off");
     }
 }
 
@@ -188,6 +274,8 @@ bool config_load_file(slp_config *cfg, const char *path)
                     apply_port(cfg, key, val, lineno);
                 } else if (strcmp(key, "gamemode") == 0) {
                     apply_gamemode(cfg, key, val, lineno);
+                } else if (strcmp(key, "compression_threshold") == 0) {
+                    apply_compression_threshold(cfg, key, val, lineno);
                 } else if (strcmp(key, "welcome_message") == 0) {
                     set_string(cfg->welcome_message, sizeof cfg->welcome_message,
                                val, key, lineno);
@@ -197,6 +285,26 @@ bool config_load_file(slp_config *cfg, const char *path)
                 } else if (strcmp(key, "script") == 0) {
                     set_string(cfg->script_path, sizeof cfg->script_path,
                                val, key, lineno);
+                } else if (strcmp(key, "script_engine") == 0) {
+                    set_string(cfg->script_engine, sizeof cfg->script_engine,
+                               val, key, lineno);
+                } else if (strcmp(key, "store") == 0) {
+                    set_string(cfg->store_path, sizeof cfg->store_path,
+                               val, key, lineno);
+                } else if (strcmp(key, "world_save") == 0) {
+                    set_string(cfg->world_save_path,
+                               sizeof cfg->world_save_path,
+                               val, key, lineno);
+                } else if (strcmp(key, "player_save") == 0) {
+                    set_string(cfg->player_save_path,
+                               sizeof cfg->player_save_path,
+                               val, key, lineno);
+                } else if (strcmp(key, "world_seed") == 0) {
+                    apply_world_seed(cfg, key, val, lineno);
+                } else if (strcmp(key, "world_type") == 0) {
+                    apply_world_type(cfg, key, val, lineno);
+                } else if (strcmp(key, "encryption") == 0) {
+                    apply_encryption(cfg, key, val, lineno);
                 } else {
                     slp_log("config %s:%d: unknown key '%s' — ignored",
                             path, lineno, key);

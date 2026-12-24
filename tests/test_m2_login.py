@@ -5,7 +5,8 @@
 
 Simulates the real client's wire behavior end to end:
 
-  handshake(next=2) -> login_start -> Set Compression(-1) -> Login Success
+  handshake(next=2) -> login_start -> Login Success (Set Compression is
+  OMITTED at threshold -1 — vanilla parity)
   -> Join Game (parsed field by field; the dimensionCodec NBT blob is
      checked against the golden fingerprint of the vanilla capture —
      length + sha256; the blob itself is no longer in the tree)
@@ -15,9 +16,12 @@ Simulates the real client's wire behavior end to end:
 ...plus the rude paths: bad usernames get a login Disconnect, a wrong
 keep-alive id gets kicked, an unanswered challenge gets "Timed out".
 
-Keep-alives run on a 15 s cadence — that's the protocol, not us — so the
-three slow scenarios run in parallel threads and the whole suite takes
-~40 s wall clock.
+Keep-alives run on a 15 s cadence — that's the protocol, not us. The
+happy-join scenario runs first and ALONE (spawn slots are assigned in
+join order, so it must be the sole occupant of PLAY when it joins to
+deterministically get spawn slot 0 — 8/65/8); its ~34 s keep-alive loop
+then overlaps the two keep-alive scenarios, and the whole suite still
+takes ~40 s wall clock.
 
 Usage:  ./slopcraft &   then   python3 tests/test_m2_login.py
 """
@@ -40,8 +44,9 @@ PORT = int(os.environ.get("TARGET_PORT", "25565"))
 # Golden fingerprint of the vanilla 1.20.1 dimensionCodec capture
 # (39164 bytes). The blob was deleted from the tree in c975d7f; the
 # sha256 is the one recorded in the banner of src/dimension_codec_gen.c
-# (restore the blob with `git show c975d7f^:dimension_codec.bin` if you
-# ever need it). Keep in sync with tests/test_nbt.c (CODEC_GOLDEN_LEN /
+# (c975d7f is a documented ghost — PLAN.md: the pre-squash objects are
+# unrecoverable — so the blob cannot be restored from git; re-capture
+# it with tools/capture_joingame.py if you ever need it). Keep in sync with tests/test_nbt.c (CODEC_GOLDEN_LEN /
 # CODEC_GOLDEN_FNV — same capture, digest on the C side).
 CODEC_GOLDEN_LEN = 39164
 CODEC_GOLDEN_SHA256 = ("962917ce614ecc4cd32bb477e2ce48c2766ba1f"
@@ -404,19 +409,26 @@ def parse_joingame(sc, body):
     say(f"       (seed {seed}, codec {len(codec)} bytes)")
 
 
-def sc_happy(sc):
-    """The whole M2 definition of done: in, alive, keep-alived, un-kicked."""
+def sc_happy(sc, spawn_done=None):
+    """The whole M2 definition of done: in, alive, keep-alived, un-kicked.
+
+    `spawn_done` (an optional threading.Event) is set once the spawn
+    position check passes — main() waits on it before starting the
+    keep-alive scenarios, so happy-join is the SOLE occupant of PLAY at
+    its join and deterministically gets spawn slot 0 (8/65/8). Spawn
+    slots are assigned in join order, so without this the byte-exact
+    spawn pin races against the KA scenarios' joins (the known flake).
+    """
     c = Conn()
     handshake_login(c, "TestPlayer")
 
-    # 1. Set Compression: threshold -1, fixed bytes.
+    # 1. Login Success — and with it the vanilla-parity pin: Set
+    # Compression is OMITTED at threshold -1 (vanilla emits it only when
+    # threshold >= 0), so Login Success is the FIRST packet after
+    # login_start. Offline UUID, name, zero properties, no trailing.
     pid, body = c.read_packet()
-    sc.check(pid == 0x03, "Set Compression packet id 0x03", f"got 0x{pid:02x}")
-    sc.check(body == b"\xff\xff\xff\xff\x0f", "threshold -1 as ff ff ff ff 0f", body.hex())
-
-    # 2. Login Success: offline UUID, name, zero properties, no trailing.
-    pid, body = c.read_packet()
-    sc.check(pid == 0x02, "Login Success packet id 0x02", f"got 0x{pid:02x}")
+    sc.check(pid == 0x02, "Login Success packet id 0x02 (first packet — no Set Compression at -1)",
+             f"got 0x{pid:02x}")
     cur = Cursor(body)
     uuid = cur.uuid16()
     name = cur.string()
@@ -426,17 +438,17 @@ def sc_happy(sc):
     sc.check(props == 0, "zero properties", str(props))
     sc.check(cur.left == 0, "nothing trailing in Login Success", f"{cur.left} bytes")
 
-    # 3. Join Game.
+    # 2. Join Game.
     pid, body = c.read_packet()
     sc.check(pid == 0x28, "Join Game packet id 0x28", f"got 0x{pid:02x}")
     parse_joingame(sc, body)
 
-    # 4. The join-sequence batch: each packet individually framed.
+    # 3. The join-sequence batch: each packet individually framed.
     pid, body = c.read_packet()
     sc.check(pid == 0x0C, "difficulty packet 0x0c", f"got 0x{pid:02x}")
     cur = Cursor(body)
-    sc.check(cur.u8() == 0 and cur.boolean() is False and cur.left == 0,
-             "difficulty peaceful + unlocked")
+    sc.check(cur.u8() == 1 and cur.boolean() is False and cur.left == 0,
+             "difficulty easy + unlocked")
 
     pid, body = c.read_packet()
     sc.check(pid == 0x3A, "player_info packet 0x3a", f"got 0x{pid:02x}")
@@ -460,6 +472,10 @@ def sc_happy(sc):
     yaw, pitch = cur.f32(), cur.f32()
     flags, tid = cur.i8(), cur.varint()
     sc.check((x, y, z) == (8.0, 65.0, 8.0), "spawn 8/65/8", f"{x},{y},{z}")
+    # Spawn slot is now locked: happy-join was the sole occupant of PLAY
+    # at join time. Release main() so the keep-alive scenarios may join.
+    if spawn_done is not None:
+        spawn_done.set()
     sc.check(yaw == 0.0 and pitch == 0.0, "yaw/pitch 0")
     sc.check(flags == 0, "position flags 0", str(flags))
     sc.check(tid == 1, "teleportId 1", str(tid))
@@ -482,20 +498,20 @@ def sc_happy(sc):
              and abs(cur.f32() - 0.1) < 1e-6 and cur.left == 0,
              "abilities = vanilla creative (0d, 0.05, 0.1)")
 
-    # 5. Confirm the teleport, like a real client's first play packet.
+    # 4. Confirm the teleport, like a real client's first play packet.
     c.send(packet(0x00, varint(1)))
 
-    # 6. The brand announcement a vanilla client fires on spawn:
+    # 5. The brand announcement a vanilla client fires on spawn:
     #    custom_payload {channel: "minecraft:brand", data: restBuffer}.
     #    The server must tolerate it, not kick us (it did once — 0x0d was
     #    missing from the idle set and the real client got disconnected).
     c.send(packet(0x0d, string("minecraft:brand") + b"minecraft:1.20.1"))
 
-    # 7. Idle-client traffic the server must tolerate (movement, onGround).
+    # 6. Idle-client traffic the server must tolerate (movement, onGround).
     #    0x14 position is {f64 x, y, z, bool on_ground} — 25 bytes.
     c.send(packet(0x14, struct.pack(">dddB", 8.0, 65.0, 8.0, 1)))
 
-    # 8. The keep-alive pump: ~34 s, answer every challenge, expect >= 2,
+    # 7. The keep-alive pump: ~34 s, answer every challenge, expect >= 2,
     #    and above all: no kick.
     c.s.settimeout(1.0)
     deadline = time.monotonic() + 34
@@ -606,24 +622,44 @@ def main():
     sc_user = Scenario("usernames")
     run_safe(sc_user, sc_bad_usernames)
 
-    # The slow ones share the 15 s keep-alive clock; run them together.
-    slow = [("happy-join", sc_happy),
-            ("wrong-ka", sc_wrong_keepalive),
+    # happy-join must be the SOLE occupant of PLAY when it joins: spawn
+    # slots are assigned in join order, so a client joining first steals
+    # slot 0 and breaks the byte-exact 8/65/8 pin (the known flake).
+    # Start it alone, wait for its spawn check to land, THEN start the
+    # two keep-alive scenarios. happy-join's remaining ~34 s keep-alive
+    # loop overlaps them, so the suite still takes ~40 s wall clock.
+    spawn_done = threading.Event()
+    sc_happy_sc = Scenario("happy-join")
+
+    def run_happy():
+        try:
+            sc_happy(sc_happy_sc, spawn_done)
+        except Exception as e:  # noqa: BLE001 — a crashed scenario is a failed scenario
+            sc_happy_sc.failures.append(f"happy-join: crashed: {e!r}")
+            say(f"[FAIL] (happy-join) crashed: {e!r}")
+        finally:
+            # Release main() even if the join died early — the KA
+            # scenarios must not stall behind a dead happy-join.
+            spawn_done.set()
+
+    slow = [("wrong-ka", sc_wrong_keepalive),
             ("ka-timeout", sc_keepalive_timeout)]
-    scenarios = [sc_user]
+    scenarios = [sc_user, sc_happy_sc]
     threads = []
     for name, fn in slow:
         sc = Scenario(name)
         scenarios.append(sc)
-        t = threading.Thread(target=run_safe, args=(sc, fn), name=name)
-        threads.append(t)
+        threads.append(threading.Thread(target=run_safe, args=(sc, fn), name=name))
 
     say(f"--- M2 login suite: {len(scenarios)} scenarios, "
-        f"slow ones in parallel (~40 s) ---")
+        f"happy-join serial + keep-alive pair in parallel (~40 s) ---")
     t0 = time.monotonic()
+    t_happy = threading.Thread(target=run_happy, name="happy-join")
+    t_happy.start()
+    spawn_done.wait(timeout=60)  # generous; the join sequence takes ~1 s
     for t in threads:
         t.start()
-    for t in threads:
+    for t in [t_happy] + threads:
         t.join(timeout=240)
         if t.is_alive():
             say(f"[FAIL] ({t.name}) thread hung")

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /*
- * world_overlay.h — sparse block edits on top of the stateless flat
- * generator (M4b: block place/break).
+ * world_overlay.h — sparse block edits on top of the generator (flat by
+ * default, seeded on request — Track A). M4b: block place/break.
  *
  * The flat world (world.c) is a pure function — infinite, stateless,
  * identical everywhere. Players change it: breaking the grass under
@@ -12,11 +12,18 @@
  * serializer before it emits a section (chunk.c) and by the edit
  * handlers in packets.c for dedupe ("already air? say nothing").
  *
- * v1 shape, per PLAN.md: linear scans, in-memory only (no persistence —
- * edits live as long as the process; "survives re-login" means across
- * connections, not restarts). The upgrade path if it ever matters is a
- * hash bucket per chunk column; at toy scale a 4096-entry linear scan
- * per chunk build is invisible next to the serialization itself.
+ * v1 shape, per PLAN.md: linear scans; the edit table is a delta on
+ * top of the generator, consulted by the chunk serializer before it
+ * emits a section (chunk.c) and by the edit handlers in packets.c for
+ * dedupe ("already air? say nothing"). Track D (persistence) adds the
+ * save/load pair below: the table rides a bounds-checked binary file
+ * (magic + version + fixed 16-byte records, the store.c discipline —
+ * atomic tmp + rename + fsync, loud corruption warnings, missing file
+ * = normal empty), so edits survive restarts. In-memory stays the
+ * default (no `world_save` key = no persistence, zero behavior
+ * change). The upgrade path if it ever matters is a hash bucket per
+ * chunk column; at toy scale a 4096-entry linear scan per chunk build
+ * is invisible next to the serialization itself.
  */
 #ifndef SLOPCRAFT_WORLD_OVERLAY_H
 #define SLOPCRAFT_WORLD_OVERLAY_H
@@ -65,5 +72,34 @@ size_t world_overlay_chunk_edits(int cx, int cz, world_edit *out, size_t max);
  * ("is it already air?") and anything else asking "what's there now".
  */
 int world_overlay_block_at(int x, int y, int z);
+
+/*
+ * Track D: persistence. The on-disk format is a bounds-checked binary
+ * blob, the store.c discipline:
+ *
+ *   header : "SLPW" (4-byte magic) + uint32 version (1), little-endian
+ *   count  : uint32 — the number of records, capped at WORLD_OVERLAY_MAX
+ *   body   : `count` fixed 16-byte records, little-endian:
+ *              int32 x | int32 y | int32 z | uint32 state
+ *
+ * world_overlay_save writes it ATOMICALLY (tmp + rename + fsync — the
+ * M13/M15 durability discipline) and clears the dirty flag only on
+ * success, so a failed save retries at the next periodic tick.
+ * world_overlay_load REPLACES the table: missing file = empty and true
+ * (perfectly normal on a fresh server); ANY malformation (bad magic,
+ * bad version, a count past the cap, a record that runs off the end, a
+ * y outside the world) = false with *corrupt set — the caller logs a
+ * loud warning and the overlay starts empty. Loaded state is never
+ * dirty (it matches the file).
+ */
+bool world_overlay_save(const char *path);
+bool world_overlay_load(const char *path, bool *corrupt);
+
+/* The number of registered edits (for the startup/shutdown log lines). */
+size_t world_overlay_count(void);
+
+/* True when an edit landed since the last successful save — the main
+ * loop's periodic-save trigger. */
+bool world_overlay_is_dirty(void);
 
 #endif /* SLOPCRAFT_WORLD_OVERLAY_H */

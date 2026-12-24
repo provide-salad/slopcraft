@@ -21,15 +21,19 @@ Simulates a vanilla 1.20.1 client far enough to exercise M3 end to end:
 
   sc_move — stream-on-move:
       * position packet to chunk (3, 0)  -> exactly the 15-chunk delta
-        strip (new 5x5 window minus the old one), fully validated
-      * position packet still inside the window -> ZERO chunk packets
-      * position packet out again -> the next 15-chunk strip
+        strip (3-chunk crossing: new 5x5 window minus the old one), fully
+        validated
+      * position packet WITHIN the same chunk -> ZERO chunk packets
+      * crossing to chunk (4, 0)  -> the 5-chunk entering column x=6
+        (the case the pre-fix "quiet inside window" behavior skipped,
+        leaving void ahead of the player)
+      * crossing to chunk (6, 0)  -> the 10-chunk delta x=7..8
 
   sc_negative — the same walks on the negative side of the axis:
       * floor (not truncation) for negative coords: x=-33 is chunk -3,
         and a truncating implementation would stream a different delta
-      * partial re-centers (one new column), and a diagonal jump whose
-        new window only overlaps the old one in x
+      * quiet within a chunk, per-chunk crossing deltas, and a diagonal
+        jump whose new window only overlaps the old one in x
 
   sc_bounds — hostile positions:
       * NaN and absurdly large x kill the connection instead of
@@ -392,15 +396,17 @@ def parse_chunk(body):
 # ---------------- scenarios ----------------
 
 def login_to_play(c):
-    """handshake + login_start; consume Set Compression / Login Success /
-    Join Game. Returns nothing."""
+    """handshake + login_start; consume Login Success / Join Game.
+    Returns nothing."""
     handshake_login(c, "ChunkBot")
     pids = []
-    for want in (0x03, 0x02, 0x28):
+    for want in (0x02, 0x28):
         pid, _ = c.read_packet(timeout=10)
         pids.append(pid)
-    check(pids == [0x03, 0x02, 0x28],
-          "login -> Set Compression -> Login Success -> Join Game", str(pids))
+    # Set Compression omitted at threshold -1 — vanilla parity.
+    check(pids == [0x02, 0x28],
+          "login -> Login Success -> Join Game (no Set Compression at -1)",
+          str(pids))
 
 
 def collect_chunks(c, want, timeout=20.0, quiet=2.0):
@@ -496,7 +502,14 @@ def sc_burst():
 
 
 def sc_move():
-    """Stream-on-move: delta strips, and nothing when still inside."""
+    """Stream-on-move: delta strips on CHUNK CROSSINGS, quiet within a chunk.
+
+    The re-center trigger is a chunk crossing, not "the player left the
+    window": every crossing streams the columns that newly entered the
+    player's current window, so coverage tracks the player (no void ahead
+    — the pre-fix "quiet inside window" behavior left up to RADIUS chunks
+    of void ahead of a walker). Wiggling inside one chunk is the only
+    quiet case (the window is unchanged)."""
     c = Conn()
     try:
         login_to_play(c)
@@ -507,7 +520,8 @@ def sc_move():
         check(set(first) == expected_window(SPAWN_CHUNK),
               "initial burst present before moving")
 
-        # 1. Walk out to chunk (3, 0): re-center, delta = x in 3..5.
+        # 1. Walk out to chunk (3, 0): a 3-chunk crossing streams the
+        #    3 entering columns x 3..5 (new 5x5 window minus the old).
         move_packet(c, 56.0, 65.0, 8.0)
         moved = collect_chunks(c, 15, quiet=1.5)
         want = {(x, z) for x in (3, 4, 5) for z in range(-RADIUS, RADIUS + 1)}
@@ -520,28 +534,44 @@ def sc_move():
             cx, cz = parse_chunk(moved[key])
             check((cx, cz) == key, "delta chunk (%d, %d) reparses clean" % key)
 
-        # 2. Still inside the new window (chunk 4): ZERO new chunks.
-        move_packet(c, 72.0, 65.0, 8.0)
+        # 2. Wiggle WITHIN chunk 3 (same chunk): ZERO new chunks. The
+        #    window is unchanged, so the fast path streams nothing.
+        move_packet(c, 60.0, 65.0, 8.0)
         inside = collect_chunks(c, 0, timeout=4, quiet=1.0)
         check(not inside,
-              "movement inside the streamed window sends no chunks "
+              "movement within the same chunk sends no chunks "
               "(got %s)" % sorted(inside))
 
-        # 3. Out again to chunk (6, 0): next delta strip, x in 6..8.
+        # 3. Cross to chunk (4, 0): a 1-chunk crossing streams the one
+        #    entering column x=6 (5 chunks). This is the case the old
+        #    "quiet inside window" pin got wrong — it left x=6 unstreamed
+        #    (void ahead) until the window edge.
+        move_packet(c, 72.0, 65.0, 8.0)
+        crossed = collect_chunks(c, 5, quiet=1.5)
+        want2 = {(6, z) for z in range(-RADIUS, RADIUS + 1)}
+        check(set(crossed) == want2,
+              "crossing to chunk (4,0) streams the 5-chunk entering column "
+              "x=6 (missing %s, extra %s)"
+              % (sorted(want2 - set(crossed)), sorted(set(crossed) - want2)))
+        cx, cz = parse_chunk(crossed[(6, 0)])
+        check((cx, cz) == (6, 0), "crossing chunk (6, 0) reparses clean")
+
+        # 4. Cross to chunk (6, 0): a 2-chunk crossing streams the two
+        #    entering columns x=7,8 (10 chunks); x=6 was sent in step 3.
         move_packet(c, 104.0, 65.0, 8.0)
-        again = collect_chunks(c, 15, quiet=1.5)
-        want2 = {(x, z) for x in (6, 7, 8) for z in range(-RADIUS, RADIUS + 1)}
-        check(set(again) == want2,
-              "move to chunk (6,0) streams the next 15-chunk delta "
+        again = collect_chunks(c, 10, quiet=1.5)
+        want3 = {(x, z) for x in (7, 8) for z in range(-RADIUS, RADIUS + 1)}
+        check(set(again) == want3,
+              "crossing to chunk (6,0) streams the 10-chunk delta x=7..8 "
               "(missing %s, extra %s)"
-              % (sorted(want2 - set(again)), sorted(set(again) - want2)))
-        print("[PASS] stream-on-move: delta strips exact, quiet inside window")
+              % (sorted(want3 - set(again)), sorted(set(again) - want3)))
+        print("[PASS] stream-on-move: crossing deltas exact, quiet within chunk")
     finally:
         c.close()
 
 
 def sc_negative():
-    """Floor semantics on the negative side + delta strips there."""
+    """Floor semantics on the negative side + crossing deltas there."""
     c = Conn()
     try:
         login_to_play(c)
@@ -553,8 +583,8 @@ def sc_negative():
         # 1. x = -33 -> chunk -3.  floor(-33/16) = -3; a truncating
         #    implementation would compute -2 and stream a DIFFERENT
         #    delta (10 chunks instead of these 15), so this pins the
-        #    floor behavior.  New window x -5..-1, old x -2..2 ->
-        #    delta = x -5..-3.
+        #    floor behavior.  A 3-chunk crossing: new window x -5..-1,
+        #    old x -2..2 -> delta = x -5..-3.
         move_packet(c, -33.0, 65.0, 8.0)
         moved = collect_chunks(c, 15, quiet=1.5)
         want = {(x, z) for x in (-5, -4, -3)
@@ -564,40 +594,53 @@ def sc_negative():
               "(missing %s, extra %s)"
               % (sorted(want - set(moved)), sorted(set(moved) - want)))
 
-        # 2. chunk (-4, 0) is inside the new window: ZERO new chunks.
-        move_packet(c, -57.0, 65.0, 8.0)
+        # 2. Wiggle WITHIN chunk -3 (x=-40 is still floor(-40/16) = -3):
+        #    ZERO new chunks — the window is unchanged.
+        move_packet(c, -40.0, 65.0, 8.0)
         inside = collect_chunks(c, 0, timeout=4, quiet=1.0)
         check(not inside,
-              "movement inside the streamed window sends no chunks "
+              "movement within the same chunk sends no chunks "
               "(got %s)" % sorted(inside))
 
-        # 3. x = -90 -> chunk -6: one more re-center, delta x -8..-6.
-        move_packet(c, -90.0, 65.0, 8.0)
-        again = collect_chunks(c, 15, quiet=1.5)
-        want2 = {(x, z) for x in (-8, -7, -6)
-                 for z in range(-RADIUS, RADIUS + 1)}
-        check(set(again) == want2,
-              "move to chunk (-6,0) streams the next 15-chunk delta "
-              "(missing %s, extra %s)"
-              % (sorted(want2 - set(again)), sorted(set(again) - want2)))
+        # 3. Cross to chunk -4 (x=-57): a 1-chunk crossing streams the
+        #    one entering column x=-6 (5 chunks).
+        move_packet(c, -57.0, 65.0, 8.0)
+        crossed = collect_chunks(c, 5, quiet=1.5)
+        want2 = {(-6, z) for z in range(-RADIUS, RADIUS + 1)}
+        check(set(crossed) == want2,
+              "crossing to chunk (-4,0) streams the 5-chunk entering column "
+              "x=-6 (missing %s, extra %s)"
+              % (sorted(want2 - set(crossed)), sorted(set(crossed) - want2)))
 
-        # 4. Diagonal-ish jump: (-96, -40) -> chunk (-6, -3).  The new
+        # 4. Cross to chunk -6 (x=-90): a 2-chunk crossing streams the
+        #    two entering columns x=-8,-7 (10 chunks); x=-6 was sent in
+        #    step 3.
+        move_packet(c, -90.0, 65.0, 8.0)
+        again = collect_chunks(c, 10, quiet=1.5)
+        want3 = {(x, z) for x in (-8, -7)
+                 for z in range(-RADIUS, RADIUS + 1)}
+        check(set(again) == want3,
+              "crossing to chunk (-6,0) streams the 10-chunk delta x=-8..-7 "
+              "(missing %s, extra %s)"
+              % (sorted(want3 - set(again)), sorted(set(again) - want3)))
+
+        # 5. Diagonal-ish jump: (-96, -40) -> chunk (-6, -3).  The new
         #    window overlaps the old one only in x, so the delta is the
         #    full z strip x -8..-4, z -5..-3 (15 chunks).
         move_packet(c, -96.0, 65.0, -40.0)
         zleg = collect_chunks(c, 15, quiet=1.5)
-        want3 = {(x, z) for x in range(-8, -3) for z in (-5, -4, -3)}
-        check(set(zleg) == want3,
+        want4 = {(x, z) for x in range(-8, -3) for z in (-5, -4, -3)}
+        check(set(zleg) == want4,
               "move to chunk (-6,-3) streams the z-strip delta "
               "(missing %s, extra %s)"
-              % (sorted(want3 - set(zleg)), sorted(set(zleg) - want3)))
+              % (sorted(want4 - set(zleg)), sorted(set(zleg) - want4)))
         # every delta chunk reparses clean and carries its own coords
         for key in sorted(zleg):
             cx, cz = parse_chunk(zleg[key])
             check((cx, cz) == key,
                   "delta chunk (%d, %d) reparses clean" % key)
-        print("[PASS] negative coords: floor deltas exact, quiet inside "
-              "window, z-strip delta exact")
+        print("[PASS] negative coords: floor deltas exact, quiet within "
+              "chunk, z-strip delta exact")
     finally:
         c.close()
 

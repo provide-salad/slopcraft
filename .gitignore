@@ -1,13 +1,36 @@
 # build artifacts
 /slopcraft
+/slopcraft-asan
+/libslp.so
+/libslpvm.so
 /tests/test_md5
 /tests/test_nbt
 /tests/test_config
 /tests/test_chunk
+/tests/test_protocol
+/tests/test_fuzz
+/tests/test_crypto
+/tests/test_worldgen
+/tests/test_overlay_persist
+/tests/test_player_store
 /tests/test_script
+/tests/test_script_vm
+/tests/test_store
+# C-suite sanitizer gate outputs (make asan-test)
+/tests/*.asan
 *.o
 *.d
 __pycache__/
+
+# M13 bytecode disk cache (written next to scripts at runtime)
+*.slpbc
+*.slpbc.tmp
+
+# Track D: the world overlay's save file (when world_save is configured)
+/world-overlay.bin
+/world-overlay-vm.bin
+# Track D2: the player records file (when player_save is configured)
+/player-records.bin
 
 # reference vanilla 1.20.1 server (110 MB: jar + world + libraries),
 # used to cross-check the wire tests. Re-provision per PLAN.md.

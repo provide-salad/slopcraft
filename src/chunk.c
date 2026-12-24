@@ -47,36 +47,64 @@ void chunk_pack_bits(uint64_t *out, const uint32_t *values,
 #define HM_LONGS    37  /* ceil(256 * 9 / 64) */
 
 /*
+ * Heightmaps — capture-proven convention (protocol/1.20.1-chunk-data.md):
+ * values are biased +64, 256 column values packed 9 bits / 7 per long.
+ *
  * Flat world: the top non-air block is the grass block at y=64, and it
  * is motion-blocking, so both maps are "first empty y above the
- * reference block" = 65, biased by +64 (the overworld minimum build
- * height) to 129 for every column. Capture-verified convention — see
- * protocol/1.20.1-chunk-data.md.
+ * reference block" = 65, biased by +64 to 129 for every column.
  *
- * M4b v1 limitation: edits do NOT move the heightmaps (vanilla would
- * lower WORLD_SURFACE where the surface layer is broken, and raise
- * MOTION_BLOCKING where a block is placed). The maps stay the pristine
- * flat shape; clients tolerate the small lie (they use the maps for
- * culling/spawning heuristics, not for collision). Real heightmap
- * recomputation is M5+ material.
+ * M4b v1 limitation (extended for Track A): edits and trees do NOT move
+ * the heightmaps. Vanilla would lower WORLD_SURFACE where the surface
+ * layer is broken and raise MOTION_BLOCKING where a block is placed;
+ * the maps describe the generated terrain, not what stands on it.
+ * Clients tolerate the small lie (they use the maps for culling/spawning
+ * heuristics, not for collision). Real heightmap recomputation is M5+
+ * material.
  */
 #define HM_FLAT_VALUE 129
 
-static void chunk_write_heightmaps(wbuf *w)
+static void chunk_write_heightmaps(wbuf *w, int cx, int cz)
 {
-    int64_t longs[HM_LONGS];
-    memset(longs, 0, sizeof longs);
-    for (int v = 0; v < HM_VALUES; v++) {
-        size_t li = (size_t)v / HM_PER_LONG;
-        int off = (v % HM_PER_LONG) * HM_BITS;
-        longs[li] |= (int64_t)HM_FLAT_VALUE << off;
+    int64_t motion[HM_LONGS];
+    int64_t surface[HM_LONGS];
+    memset(motion, 0, sizeof motion);
+    memset(surface, 0, sizeof surface);
+
+    if (!world_is_seeded()) {
+        for (int v = 0; v < HM_VALUES; v++) {
+            size_t li = (size_t)v / HM_PER_LONG;
+            int off = (v % HM_PER_LONG) * HM_BITS;
+            motion[li] |= (int64_t)HM_FLAT_VALUE << off;
+            surface[li] |= (int64_t)HM_FLAT_VALUE << off;
+        }
+    } else {
+        /* Seeded: per-column values.
+         *   MOTION_BLOCKING = terrain surface + 65 — the seafloor in
+         *     water columns (water is not motion-blocking);
+         *   WORLD_SURFACE   = max(terrain, sea level) + 65 — the water
+         *     surface tops out at sea level, land at its terrain.
+         * Column index order: (z << 4) | x — the same reading order as
+         * the section data (wiki chunk-format page: rows are z, columns
+         * are x). */
+        for (int v = 0; v < HM_VALUES; v++) {
+            int lx = v & 15;
+            int lz = v >> 4;
+            int h = world_terrain_height(cx * 16 + lx, cz * 16 + lz);
+            int mb = h + 65;
+            int ws = (h > WORLD_SEA_LEVEL ? h : WORLD_SEA_LEVEL) + 65;
+            size_t li = (size_t)v / HM_PER_LONG;
+            int off = (v % HM_PER_LONG) * HM_BITS;
+            motion[li] |= (int64_t)mb << off;
+            surface[li] |= (int64_t)ws << off;
+        }
     }
 
     nbt nb;
     nbt_init(&nb, w);
     nbt_compound_begin(&nb, "");
-    nbt_long_array(&nb, "MOTION_BLOCKING", longs, HM_LONGS);
-    nbt_long_array(&nb, "WORLD_SURFACE", longs, HM_LONGS);
+    nbt_long_array(&nb, "MOTION_BLOCKING", motion, HM_LONGS);
+    nbt_long_array(&nb, "WORLD_SURFACE", surface, HM_LONGS);
     nbt_compound_end(&nb);
 }
 
@@ -270,7 +298,7 @@ static uint64_t section_mask(int first, int last)
 
 /*
  * Flat-world light — the exact wire shape the reference vanilla server
- * sends for a flat world:
+ * sends for a flat world (unchanged; the byte pins ride on it):
  *
  *   - Mask bit b refers to chunk section b-1: bit 0 is the virtual
  *     section below the world (-1), bit 1 is the bottom section
@@ -294,7 +322,7 @@ static uint64_t section_mask(int first, int last)
  * order, one per set bit of the sky mask. Every layer is uniform, which
  * makes the within-byte nibble order moot (documented open question).
  */
-static void chunk_write_light(wbuf *w)
+static void chunk_write_light_flat(wbuf *w)
 {
     /* sky mask: sections SEC_SURFACE..SEC_LIT_TOP -> bits +1 */
     wbuf_varint(w, 1);
@@ -327,6 +355,114 @@ static void chunk_write_light(wbuf *w)
     wbuf_varint(w, 0); /* no block-light arrays */
 }
 
+/*
+ * Seeded-world light (Track A) — a plausible band model, not vanilla's
+ * propagation engine:
+ *
+ *   - The lit band runs from sec_low (the section of the chunk's lowest
+ *     column top) to sec_high (the highest). Column tops come from
+ *     world_column_top: terrain, water surface, or treetop.
+ *   - sky mask: sections sec_low..sec_high carry arrays; sections
+ *     -1..sec_low-1 land in emptySky (all-solid underground, including
+ *     cave sections — the client renders those dark, which is right);
+ *     sections above sec_high are in NEITHER mask, exactly like the
+ *     flat world's upper air — the wiki chunk-format page documents the
+ *     client's fallback there (look above; the top section is fully
+ *     bright), which is why unlit upper air renders fine.
+ *   - array values: 15 where the cell is sky-exposed air (air above the
+ *     column's top). WATER conducts skylight but dims it one step per
+ *     block of depth below the surface (sea level), so the water band
+ *     shades 15 -> 0 with depth instead of shipping one all-zero —
+ *     pitch-black — section array (the reported "light level = 0 in the
+ *     entire section" bug: an ocean/underwater chunk's water band used
+ *     to be emitted entirely 0). 0 everywhere else — solid terrain, tree
+ *     cells, and cave air. Cave air sits below the column top so it
+ *     never lights up; vanilla propagates light into cave mouths, v1
+ *     does not (documented cut).
+ *   - block light: none anywhere (no light sources yet), so the block
+ *     mask is empty and every section in [-1, sec_high] lands in
+ *     emptyBlock — the flat world's shape, extended.
+ *   - nibble packing per the wiki chunk-format page: even block indices
+ *     take the low nibble of their byte, odd indices the high nibble
+ *     (the flat world's uniform layers made this moot; seeded layers do
+ *     not).
+ */
+static void chunk_write_light_seeded(wbuf *w, int cx, int cz)
+{
+    int tops[256]; /* column tops, indexed (z << 4) | x */
+    int sec_low = WORLD_SECTIONS;
+    int sec_high = 0;
+    for (int lz = 0; lz < 16; lz++) {
+        for (int lx = 0; lx < 16; lx++) {
+            int top = world_column_top(cx * 16 + lx, cz * 16 + lz);
+            tops[(lz << 4) | lx] = top;
+            int s = (top - WORLD_MIN_Y) / 16;
+            if (s < sec_low)
+                sec_low = s;
+            if (s > sec_high)
+                sec_high = s;
+        }
+    }
+
+    /* sky mask: sections sec_low..sec_high -> bits +1 */
+    wbuf_varint(w, 1);
+    wbuf_u64(w, section_mask(sec_low + 1, sec_high + 1));
+
+    wbuf_varint(w, 0); /* no block light */
+
+    /* empty sky: sections -1..sec_low-1 -> bits 0..sec_low */
+    wbuf_varint(w, 1);
+    wbuf_u64(w, section_mask(0, sec_low));
+
+    /* empty block: sections -1..sec_high -> bits 0..sec_high+1 */
+    wbuf_varint(w, 1);
+    wbuf_u64(w, section_mask(0, sec_high + 1));
+
+    /* sky arrays: one per sky-mask bit, ascending section order */
+    wbuf_varint(w, (uint32_t)(sec_high - sec_low + 1));
+    for (int sec = sec_low; sec <= sec_high; sec++) {
+        uint8_t arr[2048];
+        memset(arr, 0, sizeof arr);
+        int base_y = WORLD_MIN_Y + sec * 16;
+        for (int ly = 0; ly < 16; ly++) {
+            int y = base_y + ly;
+            for (int lz = 0; lz < 16; lz++) {
+                for (int lx = 0; lx < 16; lx++) {
+                    size_t j = (size_t)((ly << 8) | (lz << 4) | lx);
+                    int blk = world_block_at(cx * 16 + lx, y, cz * 16 + lz);
+                    int light = 0;
+                    if (y > tops[(lz << 4) | lx] && blk == BL_AIR) {
+                        light = 15; /* sky-exposed air: full skylight */
+                    } else if (blk == BL_WATER) {
+                        /* Water conducts skylight but dims one step per
+                         * block of depth below the surface, so the water
+                         * band shades 15 (surface) -> 0 (deep) instead of
+                         * shipping one all-zero, pitch-black array. */
+                        int d = WORLD_SEA_LEVEL - y;
+                        light = (d >= 15) ? 0 : 15 - d;
+                    }
+                    if (light)
+                        arr[j >> 1] |=
+                            (uint8_t)(light << ((j & 1) ? 4 : 0));
+                }
+            }
+        }
+        wbuf_varint(w, (uint32_t)sizeof arr);
+        wbuf_bytes(w, arr, sizeof arr);
+    }
+
+    wbuf_varint(w, 0); /* no block-light arrays */
+}
+
+static void chunk_write_light(wbuf *w, int cx, int cz)
+{
+    if (!world_is_seeded()) {
+        chunk_write_light_flat(w);
+        return;
+    }
+    chunk_write_light_seeded(w, cx, cz);
+}
+
 /* ---------------- the packet ---------------- */
 
 void chunk_build(wbuf *w, int cx, int cz)
@@ -335,7 +471,7 @@ void chunk_build(wbuf *w, int cx, int cz)
     wbuf_i32(w, cx);
     wbuf_i32(w, cz);
 
-    chunk_write_heightmaps(w);
+    chunk_write_heightmaps(w, cx, cz);
 
     /* chunkData: VarInt byte length + bytes. Build into a scratch wbuf
      * first — the length isn't known until the blob is done. */
@@ -348,5 +484,5 @@ void chunk_build(wbuf *w, int cx, int cz)
 
     wbuf_varint(w, 0); /* zero block entities */
 
-    chunk_write_light(w);
+    chunk_write_light(w, cx, cz);
 }

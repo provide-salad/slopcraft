@@ -44,8 +44,11 @@ Scenarios:
   cap     — the 256-char cap matrix: 256 ASCII accepted, 257 kicked;
             128 emoji (256 UTF-16 units) accepted, 129 kicked; 200
             CJK (600 bytes, 200 units) accepted; 300 CJK (900 bytes
-            > 768) kicked by the byte precheck. Kicked conns get
-            0x1a (reason mentions "too long") then EOF.
+            > 768) kicked by the byte precheck. Plus the worst-case
+            ASSEMBLY: a 16-char name + 256 CJK (exactly 768 wire
+            bytes, 256 units) accepted with every byte intact — the
+            "<name> message" component's true worst case. Kicked
+            conns get 0x1a (reason mentions "too long") then EOF.
   command — 0x04 "/spawn" is parsed + logged: no broadcast, no kick,
             the connection survives and can still chat; a 300-char
             command is kicked like an over-long chat.
@@ -194,14 +197,17 @@ def login_to_play(c, name):
     """handshake + login_start + teleport_confirm through Join Game."""
     handshake_login(c, name)
     pids = []
-    for _ in (0x03, 0x02, 0x28):
+    for _ in (0x02, 0x28):
         pid, body = c.read_packet(timeout=10)
         pids.append(pid)
         if pid == 0x28:
             check(struct.unpack_from(">i", body, 0)[0] > 0,
                   "Join Game carries a positive entity id")
-    check(pids == [0x03, 0x02, 0x28],
-          "login -> Set Compression -> Login Success -> Join Game", str(pids))
+    # Set Compression is OMITTED at threshold -1 — vanilla parity (vanilla
+    # sends the packet only when threshold >= 0; aligned 2026-12-19).
+    check(pids == [0x02, 0x28],
+          "login -> Login Success -> Join Game (no Set Compression at -1)",
+          str(pids))
     c.send(packet(0x00, varint(1)))  # teleport_confirm
 
 
@@ -473,9 +479,17 @@ def sc_cap():
     _cap_case("CapC200", CJK * 200, "accepted")
     # 300 CJK = 900 bytes > the 768-byte precheck -> kicked.
     _cap_case("CapC300", CJK * 300, "kicked")
-    print("[PASS] cap: 256 ASCII / 128 emoji / 200 CJK accepted; 257 "
-          "ASCII / 129 emoji / 300 CJK (byte precheck) kicked with 0x1a "
-          "+ EOF")
+    # Worst-case ASSEMBLY: 16-char name + 256 CJK = exactly 768 wire
+    # bytes and 256 UTF-16 units -> accepted, and the broadcast keeps
+    # EVERY byte. "<" + 16 + "> " + 768 + NUL = 788 is the assembled
+    # component's true worst case; the scratch buffer was once one
+    # byte short and truncated the last message byte (invalid UTF-8
+    # on the wire). Both inputs are legal vanilla-wise, so this is a
+    # real-client-reachable path, not a synthetic one.
+    _cap_case("SixteenCharNames", CJK * 256, "accepted")
+    print("[PASS] cap: 256 ASCII / 128 emoji / 200 CJK / 16-char-name+"
+          "256-CJK (768-byte worst case) accepted; 257 ASCII / 129 "
+          "emoji / 300 CJK (byte precheck) kicked with 0x1a + EOF")
 
 
 def sc_command():

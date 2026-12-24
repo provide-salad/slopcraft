@@ -16,8 +16,9 @@ the length + sha256 recorded in the generated file's banner, so a
 drifted generated file (or encoder) fails the test suite. `--check` is
 the regeneration-time equivalent — it diffs a fresh regeneration
 against the committed file, but it needs the capture blob (the tree
-copy was deleted in c975d7f; restore with
-`git show c975d7f^:dimension_codec.bin`).
+copy was deleted in c975d7f — a documented ghost (PLAN.md: the
+pre-squash objects are unrecoverable), so it cannot be restored from
+git; re-capture it with tools/capture_joingame.py).
 
 usage:
   python3 tools/nbt2c.py dimension_codec.bin
